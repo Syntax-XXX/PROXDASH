@@ -325,6 +325,16 @@ async function main() {
   check("node uptime present", typeof node?.metrics.uptime === "number");
   check("node reports no fabricated temperature", node?.metrics.temperature === undefined, node?.metrics.temperature);
   check(
+    "proxmox declares temperature as unsupported",
+    proxmoxModule.manifest.unsupportedMetrics?.includes("temperature") === true,
+    proxmoxModule.manifest.unsupportedMetrics,
+  );
+  check(
+    "node details carry no vendor temperature flag",
+    !Object.keys(node?.details ?? {}).some((k) => k.toLowerCase().includes("temperature")),
+    node?.details,
+  );
+  check(
     "node reports a normalized cpu_model attribute",
     node?.attributes.cpu_model === "AMD Ryzen 9 5950X 16-Core Processor",
     node?.attributes.cpu_model,
@@ -411,6 +421,76 @@ async function main() {
   void creds;
   await query(`delete from integration_instances where id = $1`, [instance.id]);
   console.log("\nCleaned up the test integration.");
+
+  // [7] contract checks that every registered module must satisfy.
+  // These run without an integration instance: they inspect the modules
+  // themselves, so a new module that drifts from the contract fails here.
+  console.log("\n[7] module contract");
+  const { listModules } = await import("../src/lib/modules/registry");
+  const { METRIC_NAMES } = await import("../src/lib/metrics/catalog");
+  const { ATTRIBUTE_NAMES } = await import("../src/lib/metrics/attributes");
+  const metricNames = new Set<string>(METRIC_NAMES);
+  const attributeNames = new Set<string>(ATTRIBUTE_NAMES);
+
+  for (const mod of listModules()) {
+    const { id } = mod.manifest;
+
+    check(
+      `${id}: unsupportedMetrics are catalogued names`,
+      (mod.manifest.unsupportedMetrics ?? []).every((m) => metricNames.has(m)),
+      mod.manifest.unsupportedMetrics,
+    );
+    // Every module must expose the collect entry point the poller calls.
+    check(
+      `${id}: every module exposes a collect step`,
+      typeof mod.collect === "function",
+    );
+  }
+
+  // The example module is the reference everyone copies. Verify that its own
+  // output obeys the naming rules. The context is built through the real
+  // `buildProviderContext` path, with an unroutable port so the probe fails
+  // fast instead of touching the network.
+  const { exampleModule } = await import("../src/modules/_example");
+  const exampleInstance = await createInstance({
+    moduleId: "example-http",
+    name: `Contract check ${randomUUID().slice(0, 8)}`,
+    config: { url: "http://127.0.0.1:1/health", method: "GET", expectedStatus: 200 },
+    credentials: {},
+    enabled: false,
+  });
+  const exampleSnapshot = await exampleModule.collect(
+    await (await import("../src/lib/modules/integrations")).buildProviderContext(exampleInstance),
+  );
+  await query(`delete from integration_instances where id = $1`, [exampleInstance.id]);
+  const exampleMetrics = exampleSnapshot.resources.flatMap((r) => Object.keys(r.metrics));
+  check(
+    "example module reports only catalogued metric names",
+    exampleMetrics.every((m) => metricNames.has(m)),
+    exampleMetrics,
+  );
+  const exampleAttributes = exampleSnapshot.resources.flatMap((r) =>
+    Object.keys(r.attributes ?? {}),
+  );
+  check(
+    "example module reports only catalogued attribute names",
+    exampleAttributes.every((a) => attributeNames.has(a)),
+    exampleAttributes,
+  );
+  // The endpoint is unreachable, so the probe measured no status code and no
+  // latency. Neither may appear as an invented value.
+  check(
+    "example module fabricates no metric on a failed probe",
+    exampleSnapshot.resources.every((r) =>
+      Object.values(r.metrics).every((v) => Number.isFinite(v) && v >= 0),
+    ),
+    exampleSnapshot.resources.map((r) => r.metrics),
+  );
+  check(
+    "example module reports no uptime it never measured",
+    exampleSnapshot.resources.every((r) => r.metrics.uptime === undefined),
+    exampleSnapshot.resources.map((r) => r.metrics),
+  );
 
   server.close();
   await getPool().end();

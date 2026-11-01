@@ -138,6 +138,9 @@ const manifest: ModuleManifest = {
   configFields,
   credentialFields,
   defaultPollIntervalSeconds: 30,
+  // The Proxmox REST API exposes no temperature sensor reading, so the metric
+  // is declared unsupported rather than shown as an empty or invented value.
+  unsupportedMetrics: ["temperature"],
   docsUrl: "https://pve.proxmox.com/pve-docs/api-viewer/",
 };
 
@@ -416,8 +419,6 @@ function nodeResource(
       bootMode: status?.["boot-info"]?.mode ?? null,
       secureBoot: status?.["boot-info"]?.secureboot ?? null,
       subscriptionLevel: extra.level ?? null,
-      /** Proxmox exposes no temperature reading through its REST API. */
-      temperatureSupported: false,
     },
   };
 }

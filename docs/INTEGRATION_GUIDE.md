@@ -77,9 +77,16 @@ Each resource is a `NormalizedResource`:
   status: "running",             // online | offline | running | stopped | unknown
   metrics: { cpu: 0.13, mem_used: 1113062535, uptime: 265200 },
   units: { mem_used: "B" },
-  details: { /* vendor detail for the detail view; core never reads this */ },
+  attributes: { cpu_model: "AMD Ryzen 9 5950X 16-Core Processor" },
+  details: { /* vendor detail, stored for the detail view; core never reads this */ },
 }
 ```
+
+`metrics` holds numbers. `attributes` holds the descriptive text the UI shows —
+a CPU model, a storage backend — and its names come from
+`src/lib/metrics/attributes.ts`, never from the vendor's field names. Anything
+the core displays or filters on must be normalized into one of those two, not
+left in `details`: the core stores `details` but never reads a key from it.
 
 Metric names and their formatting come from the catalog:
 
@@ -89,11 +96,17 @@ Metric names and their formatting come from the catalog:
 "net_in", "net_out"   // rate-bytes, B/s
 "disk_usage_percent"  // percent: already 0..100
 "uptime"              // seconds
+"response_latency"    // milliseconds
 "temperature"         // celsius
 ```
 
 Declare the format once in the catalog, not in your integration — a `cpu` of
 `0.13` is rendered as `13%` everywhere.
+
+If your upstream API cannot supply a catalogued metric at all, name it in
+`manifest.unsupportedMetrics`. The metrics explorer then says the source does
+not report it, instead of leaving the user to guess whether collection is
+merely behind. Do not list a metric that is only temporarily empty.
 
 ## Capabilities
 
@@ -206,10 +219,15 @@ cache cannot outlive its instance.
 ## Checklist
 
 - [ ] `manifest` has a stable `id`, accurate `capabilities`, and both field lists
+- [ ] `manifest.unsupportedMetrics` names only metrics the upstream cannot supply
 - [ ] `validateConfig` rejects bad input with field-keyed messages
 - [ ] `testConnection` performs a real request with unsaved credentials
 - [ ] `collect` never throws for a partial failure and never fabricates a value
+- [ ] Every reported value was measured; nothing is defaulted to `0`
 - [ ] `scopeId` values are stable across cycles
-- [ ] Metrics use names from the catalog, with units declared there
+- [ ] Metrics use names from `METRIC_NAMES`; attributes use names from
+      `ATTRIBUTE_NAMES`; units are declared in the catalog
+- [ ] Nothing the core displays is left in vendor-specific `details`
 - [ ] The module is registered in `registry.ts` and imported nowhere else
+- [ ] `npm run test:e2e` passes; it enforces the naming and honesty rules
 - [ ] The integration is read-only unless there is a deliberate reason otherwise

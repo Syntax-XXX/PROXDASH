@@ -10,7 +10,7 @@ import { Skeleton } from "@/components/ui/progress";
 import { TimeSeriesChart, type ChartPoint } from "@/components/charts/time-series-chart";
 import { useApi, useLiveRefresh } from "@/lib/hooks/use-api";
 import { TIME_RANGES, type TimeRangeId } from "@/lib/metrics/ranges";
-import { metricMeta } from "@/lib/metrics/catalog";
+import { metricCatalog, metricMeta } from "@/lib/metrics/catalog";
 import { formatMetric } from "@/lib/utils/format";
 
 /**
@@ -35,20 +35,35 @@ interface SeriesPayload {
   }>;
 }
 
-const METRIC_OPTIONS = [
-  "cpu",
-  "mem_used",
-  "mem_total",
-  "swap_used",
-  "disk_used",
-  "disk_usage_percent",
-  "disk_read",
-  "disk_write",
-  "net_in",
-  "net_out",
-  "load1",
-  "uptime",
-];
+/**
+ * The metric picker is derived from the catalog rather than a hand-written
+ * list, so a metric added to the catalog appears here without a second edit.
+ * The previous hard-coded list drifted: `response_latency` was in the catalog
+ * and the alert editor but silently missing from this picker.
+ */
+const METRIC_CATEGORY_LABELS: Record<string, string> = {
+  compute: "Compute",
+  memory: "Memory",
+  storage: "Storage",
+  network: "Network",
+  lifecycle: "Lifecycle",
+  thermal: "Thermal",
+};
+
+const METRIC_GROUPS: Array<{ category: string; options: Array<{ name: string; label: string }> }> =
+  (() => {
+    const byCategory = new Map<string, Array<{ name: string; label: string }>>();
+    for (const meta of metricCatalog()) {
+      const category = meta.category ?? "other";
+      const list = byCategory.get(category) ?? [];
+      list.push({ name: meta.name, label: meta.label });
+      byCategory.set(category, list);
+    }
+    return [...byCategory.entries()].map(([category, options]) => ({
+      category,
+      options,
+    }));
+  })();
 
 const KIND_OPTIONS = [
   { value: "node", label: "Nodes" },
@@ -59,11 +74,14 @@ const KIND_OPTIONS = [
 
 export function MetricsExplorer({
   instances,
+  unsupportedByModule,
   initialMetric,
   initialKind,
   initialInstance,
 }: {
   instances: Array<{ id: string; name: string }>;
+  /** Normalized metrics each module can never report, keyed by module id. */
+  unsupportedByModule: Record<string, string[]>;
   initialMetric?: string;
   initialKind?: string;
   initialInstance?: string;
@@ -84,6 +102,15 @@ export function MetricsExplorer({
   useLiveRefresh(refresh, { fallbackIntervalMs: 60_000 });
 
   const meta = metricMeta(metric);
+
+  /**
+   * Every enabled module declares that it can never supply this metric. In that
+   * case an empty chart is expected, not a gap in collection, and the empty
+   * state says so rather than implying samples are still arriving.
+   */
+  const unsupportedEverywhere =
+    Object.keys(unsupportedByModule).length > 0 &&
+    Object.values(unsupportedByModule).every((metrics) => metrics.includes(metric));
 
   const chart = React.useMemo(() => {
     if (!data) return { data: [] as ChartPoint[], keys: [] as Array<{ key: string; label: string }> };
@@ -133,10 +160,17 @@ export function MetricsExplorer({
           aria-label="Metric"
           className="w-44"
         >
-          {METRIC_OPTIONS.map((name) => (
-            <option key={name} value={name}>
-              {metricMeta(name).label}
-            </option>
+          {METRIC_GROUPS.map((group) => (
+            <optgroup
+              key={group.category}
+              label={METRIC_CATEGORY_LABELS[group.category] ?? group.category}
+            >
+              {group.options.map((option) => (
+                <option key={option.name} value={option.name}>
+                  {option.label}
+                </option>
+              ))}
+            </optgroup>
           ))}
         </Select>
 
@@ -224,6 +258,17 @@ export function MetricsExplorer({
           <div className="py-16 text-center">
             <p className="text-[13px] font-medium text-danger">Could not load metrics</p>
             <p className="mt-1 text-[11px] text-subtle">{error}</p>
+          </div>
+        ) : unsupportedEverywhere && chart.data.length === 0 ? (
+          <div className="py-16 text-center">
+            <p className="text-[13px] font-medium text-text">
+              {meta.label} is not reported by the connected services
+            </p>
+            <p className="mx-auto mt-1 max-w-md text-[11px] text-subtle">
+              Every enabled integration declares this metric as unavailable from its upstream
+              API, so no samples will ever be stored for it. This is a limitation of the
+              source, not a collection failure.
+            </p>
           </div>
         ) : (
           <TimeSeriesChart

@@ -10,6 +10,8 @@
  * from the server runtime, tests, and documentation examples alike.
  */
 
+import type { MetricName } from "@/lib/metrics/catalog";
+
 /* ------------------------------------------------------------------------- */
 /* Capabilities                                                               */
 /* ------------------------------------------------------------------------- */
@@ -250,6 +252,13 @@ export interface ModuleManifest {
   /** Fields for the credential form. All of these are encrypted at rest. */
   credentialFields: FieldDescriptor[];
   defaultPollIntervalSeconds: number;
+  /**
+   * Normalized metrics this provider can never report, for example because the
+   * upstream API does not expose them. The UI uses this to explain an absent
+   * value instead of implying the reading is merely missing or broken. An
+   * integration that simply has no data yet must not list a metric here.
+   */
+  unsupportedMetrics?: MetricName[];
   docsUrl?: string;
 }
 

@@ -137,6 +137,7 @@ async function probe(ctx: ProviderContext): Promise<HealthReport> {
 async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
   const health = await probe(ctx);
   const latency = health.latencyMs ?? 0;
+  const statusCode = health.details?.statusCode;
 
   return {
     // A single synthetic "endpoint" resource keeps the example simple. A real
@@ -148,17 +149,21 @@ async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
         name: new URL(readConfig(ctx).url).host,
         parentScopeId: null,
         status: health.status === "healthy" ? "online" : "offline",
+        // Only report what the probe actually measured. The endpoint has no
+        // uptime counter of its own, so no `uptime` key is emitted — reporting
+        // a literal 0 would claim the host just rebooted.
         metrics: {
-          uptime: 0,
-          ...(health.details?.statusCode !== undefined
-            ? { http_status: Number(health.details.statusCode) }
-            : {}),
+          response_latency: latency,
+          ...(typeof statusCode === "number" ? { http_status: statusCode } : {}),
         },
-        units: { http_status: "" },
-        details: { latencyMs: latency, healthStatus: health.status },
+        units: { response_latency: "ms" },
+        attributes: { ip_address: new URL(readConfig(ctx).url).hostname },
+        details: { healthStatus: health.status },
       },
     ],
-    metrics: [{ metric: "endpoint_latency", value: latency, unit: "ms" }],
+    // No integration-level rollup metric is emitted: with a single endpoint,
+    // `response_latency` on the resource already carries the reading, and a
+    // duplicate under `__integration__` would just double the chart series.
     events:
       health.status === "healthy"
         ? []

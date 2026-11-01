@@ -33,9 +33,21 @@ These are load-bearing. Breaking one breaks the modularity claim.
 
 Never fabricate a monitoring value. If the upstream API does not expose a
 metric, omit the key — do not emit `0` or a placeholder. The UI distinguishes
-"reported as zero" from "not reported". Proxmox exposes no temperature through
-its REST API, so the Proxmox module declares `temperatureSupported: false`.
-This rule is enforced by an assertion in `scripts/e2e-check.ts`.
+"reported as zero" from "not reported".
+
+An integration also declares metrics it can *never* supply, because the upstream
+API has no such reading, in `manifest.unsupportedMetrics`. The metrics explorer
+uses that to explain an empty chart as a source limitation rather than a
+collection gap. Proxmox exposes no temperature through its REST API, so the
+Proxmox module declares `unsupportedMetrics: ["temperature"]`. Only declare a
+metric here when it is structurally unavailable; a metric that merely has no
+samples yet must not be listed.
+
+Vendor-specific `details` are stored but never read by the core. Anything the
+core needs to display or filter on must be normalized first — as a metric name
+from `src/lib/metrics/catalog.ts` or an attribute name from
+`src/lib/metrics/attributes.ts`. This rule is enforced by assertions in
+`scripts/e2e-check.ts`.
 
 ## Commands
 
@@ -68,6 +80,12 @@ Proxmox HTTP surface.
   build", check `manifest.capabilities` before assuming the renderer is missing.
 - Two `next-server` processes will bind port 3000; a stale one silently serves
   old HTML. Kill all of them when restarting after a build.
+- **One `EventSource` per dashboard, not per widget.** Browsers allow about six
+  concurrent connections per origin over HTTP/1.1, and an `EventSource` never
+  releases its socket. One stream per live widget starved the plain `/api/*`
+  fetches queued behind them, leaving widgets stuck on their loading skeleton.
+  `src/lib/hooks/use-api.ts` keeps a single reference-counted stream; a widget
+  must go through `useLiveRefresh` rather than construct its own `EventSource`.
 
 ## Conventions
 

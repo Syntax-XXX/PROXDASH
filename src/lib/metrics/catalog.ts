@@ -36,6 +36,9 @@ export const METRIC_NAMES = [
   "uptime",
   "guest_count",
   "running_count",
+  // Generic service-level metrics, usable by any HTTP/API integration.
+  "response_latency",
+  "http_status",
   "temperature",
 ] as const;
 
@@ -86,6 +89,8 @@ export const METRIC_META: Record<string, MetricMeta> = {
   uptime: { label: "Uptime", unit: "s", format: "seconds", category: "lifecycle", kinds: ["node", "vm", "container"] },
   guest_count: { label: "Guests", unit: "", format: "count", precision: 0, category: "lifecycle", kinds: ["node"] },
   running_count: { label: "Running", unit: "", format: "count", precision: 0, category: "lifecycle", kinds: ["node"] },
+  response_latency: { label: "Response latency", unit: "ms", format: "number", higherIsWorse: true, precision: 0, category: "compute", description: "Round-trip time of a request to the upstream service.", suggestedThresholds: { warning: 500, critical: 2000 } },
+  http_status: { label: "HTTP status", unit: "", format: "count", precision: 0, category: "compute", description: "Status code returned by the most recent request." },
   temperature: { label: "Temperature", unit: "°C", format: "celsius", higherIsWorse: true, precision: 1, category: "thermal", kinds: ["node"], description: "Reported only when the upstream API exposes it." },
 };
 

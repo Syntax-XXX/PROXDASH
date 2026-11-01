@@ -43,8 +43,9 @@ The platform never invents a reading:
 - A metric the upstream API does not expose is **absent**, not zero. The UI
   renders an explicit "not reported" state instead of a placeholder number.
 - Proxmox exposes no temperature reading through its REST API, so the Proxmox
-  module sets `temperatureSupported: false` and the UI states this plainly.
-  The `temperature` metric stays in the catalog for integrations that can
+  module declares `unsupportedMetrics: ["temperature"]`. The metrics explorer
+  then explains the empty chart as a source limitation rather than a collection
+  gap. The `temperature` metric stays in the catalog for integrations that can
   supply it (for example an SSH or IPMI module).
 - A stopped VM reports the API's real zero values, and offline nodes report no
   metrics at all rather than a stale last-known figure.
