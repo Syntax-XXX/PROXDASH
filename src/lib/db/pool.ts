@@ -1,0 +1,41 @@
+import "server-only";
+import { Pool } from "pg";
+
+/**
+ * Single shared connection pool. Next.js hot-reloads modules in development,
+ * so the pool is cached on `globalThis` to avoid leaking connections.
+ */
+
+declare global {
+  var __infraPgPool: Pool | undefined;
+}
+
+export function getPool(): Pool {
+  if (!globalThis.__infraPgPool) {
+    const connectionString = process.env.DATABASE_URL;
+    if (!connectionString) {
+      throw new Error("DATABASE_URL is not set. See .env.example.");
+    }
+    const pool = new Pool({
+      connectionString,
+      max: Number(process.env.PG_POOL_MAX ?? 10),
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      application_name: "infra-dashboard",
+    });
+    // A pool-level error must not take the process down.
+    pool.on("error", (err) => {
+      console.error("[db] idle client error:", err.message);
+    });
+    globalThis.__infraPgPool = pool;
+  }
+  return globalThis.__infraPgPool;
+}
+
+export async function query<T>(
+  text: string,
+  params: unknown[] = [],
+): Promise<T[]> {
+  const result = await getPool().query(text, params as never[]);
+  return result.rows as T[];
+}

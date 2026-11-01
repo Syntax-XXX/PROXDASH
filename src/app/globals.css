@@ -1,0 +1,244 @@
+@import "tailwindcss";
+
+/*
+ * Design system tokens.
+ *
+ * Dark is the default theme; light is a first-class alternative. Every surface,
+ * border, and text colour resolves through these variables so components never
+ * hard-code a hex value.
+ */
+
+@custom-variant light (&:where(.light, .light *));
+
+:root,
+.dark {
+  color-scheme: dark;
+
+  /* Base canvas — layered neutrals with a slight cool cast, not flat black. */
+  --canvas: 226 14% 5%;
+  --surface: 226 14% 7%;
+  --surface-raised: 226 13% 9%;
+  --surface-overlay: 226 15% 11%;
+  --surface-hover: 226 12% 13%;
+
+  --border: 226 12% 16%;
+  --border-strong: 226 12% 22%;
+  --border-subtle: 226 12% 12%;
+
+  --text: 220 20% 96%;
+  --text-muted: 220 10% 66%;
+  --text-subtle: 220 9% 50%;
+
+  --accent: 258 90% 66%;
+  --accent-hover: 258 90% 72%;
+  --accent-foreground: 0 0% 100%;
+  --accent-muted: 258 60% 20%;
+
+  --success: 158 72% 44%;
+  --warning: 38 95% 56%;
+  --danger: 356 82% 60%;
+  --info: 205 88% 58%;
+  --neutral-status: 220 9% 52%;
+
+  --ring: 258 90% 66%;
+
+  /* Chart palette, ordered for maximum separation in dark mode. */
+  --chart-1: 258 90% 68%;
+  --chart-2: 190 90% 52%;
+  --chart-3: 158 70% 48%;
+  --chart-4: 38 95% 58%;
+  --chart-5: 330 82% 64%;
+  --chart-6: 205 88% 60%;
+
+  --shadow-card: 0 1px 2px 0 rgb(0 0 0 / 0.4), 0 1px 3px 0 rgb(0 0 0 / 0.3);
+  --shadow-popover: 0 10px 38px -10px rgb(0 0 0 / 0.7), 0 10px 20px -15px rgb(0 0 0 / 0.5);
+
+  --radius: 0.625rem;
+}
+
+.light {
+  color-scheme: light;
+
+  --canvas: 220 30% 98%;
+  --surface: 0 0% 100%;
+  --surface-raised: 220 30% 99%;
+  --surface-overlay: 0 0% 100%;
+  --surface-hover: 220 24% 96%;
+
+  --border: 220 16% 89%;
+  --border-strong: 220 14% 82%;
+  --border-subtle: 220 20% 93%;
+
+  --text: 224 30% 12%;
+  --text-muted: 222 12% 42%;
+  --text-subtle: 222 10% 54%;
+
+  --accent: 258 82% 58%;
+  --accent-hover: 258 82% 52%;
+  --accent-foreground: 0 0% 100%;
+  --accent-muted: 258 80% 95%;
+
+  --success: 158 68% 36%;
+  --warning: 32 92% 44%;
+  --danger: 356 74% 50%;
+  --info: 205 84% 46%;
+  --neutral-status: 222 10% 52%;
+
+  --ring: 258 82% 58%;
+
+  --chart-1: 258 78% 56%;
+  --chart-2: 190 82% 42%;
+  --chart-3: 158 62% 38%;
+  --chart-4: 32 90% 48%;
+  --chart-5: 330 74% 54%;
+  --chart-6: 205 80% 48%;
+
+  --shadow-card: 0 1px 2px 0 rgb(16 24 40 / 0.06), 0 1px 3px 0 rgb(16 24 40 / 0.1);
+  --shadow-popover: 0 10px 38px -10px rgb(16 24 40 / 0.18), 0 10px 20px -15px rgb(16 24 40 / 0.12);
+}
+
+@theme inline {
+  --color-canvas: hsl(var(--canvas));
+  --color-surface: hsl(var(--surface));
+  --color-surface-raised: hsl(var(--surface-raised));
+  --color-surface-overlay: hsl(var(--surface-overlay));
+  --color-surface-hover: hsl(var(--surface-hover));
+
+  --color-border: hsl(var(--border));
+  --color-border-strong: hsl(var(--border-strong));
+  --color-border-subtle: hsl(var(--border-subtle));
+
+  --color-text: hsl(var(--text));
+  --color-muted: hsl(var(--text-muted));
+  --color-subtle: hsl(var(--text-subtle));
+
+  --color-accent: hsl(var(--accent));
+  --color-accent-hover: hsl(var(--accent-hover));
+  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-accent-muted: hsl(var(--accent-muted));
+
+  --color-success: hsl(var(--success));
+  --color-warning: hsl(var(--warning));
+  --color-danger: hsl(var(--danger));
+  --color-info: hsl(var(--info));
+  --color-neutral-status: hsl(var(--neutral-status));
+
+  --color-chart-1: hsl(var(--chart-1));
+  --color-chart-2: hsl(var(--chart-2));
+  --color-chart-3: hsl(var(--chart-3));
+  --color-chart-4: hsl(var(--chart-4));
+  --color-chart-5: hsl(var(--chart-5));
+  --color-chart-6: hsl(var(--chart-6));
+
+  --font-sans: var(--font-geist-sans), ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SF Mono", Menlo, monospace;
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+
+  --shadow-card: var(--shadow-card);
+  --shadow-popover: var(--shadow-popover);
+
+  --animate-fade-in: fade-in 0.18s ease-out;
+  --animate-scale-in: scale-in 0.16s ease-out;
+  --animate-slide-up: slide-up 0.22s cubic-bezier(0.16, 1, 0.3, 1);
+  --animate-pulse-subtle: pulse-subtle 2.4s ease-in-out infinite;
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes scale-in {
+  from { opacity: 0; transform: scale(0.97); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes slide-up {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes pulse-subtle {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+@layer base {
+  * {
+    border-color: hsl(var(--border));
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    background-color: hsl(var(--canvas));
+    color: hsl(var(--text));
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  /* Numeric data should align column-to-column in tables and stat cards. */
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  :focus-visible {
+    outline: 2px solid hsl(var(--ring));
+    outline-offset: 2px;
+  }
+
+  ::selection {
+    background-color: hsl(var(--accent) / 0.3);
+  }
+}
+
+@layer utilities {
+  /* Slim scrollbars keep dense monitoring tables from looking heavy. */
+  .scrollbar-thin {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border-strong)) transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb {
+    background-color: hsl(var(--border-strong));
+    border-radius: 9999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  .scrollbar-thin::-webkit-scrollbar-thumb:hover {
+    background-color: hsl(var(--text-subtle));
+  }
+
+  .glass {
+    background-color: hsl(var(--surface) / 0.72);
+    backdrop-filter: blur(12px) saturate(150%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

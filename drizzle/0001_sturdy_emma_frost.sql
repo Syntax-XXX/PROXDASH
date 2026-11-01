@@ -1,0 +1,1 @@
+ALTER TABLE "resource_snapshots" ADD COLUMN "attributes" jsonb DEFAULT '{}'::jsonb NOT NULL;
