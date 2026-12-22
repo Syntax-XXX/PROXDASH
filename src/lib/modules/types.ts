@@ -72,6 +72,8 @@ export interface ValidationResult {
   ok: boolean;
   /** Field-keyed messages, surfaced inline in the settings form. */
   errors?: Record<string, string>;
+  /** Cleaned-up configuration to store instead of the submitted one. */
+  config?: Record<string, unknown>;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -153,6 +155,11 @@ export interface CollectedSnapshot {
   /** Integration-level metrics, e.g. reachable host count. */
   metrics?: Array<{ metric: string; value: number; unit?: string }>;
   events?: NormalizedEvent[];
+  /**
+   * Kinds the upstream did not answer for this time. Their resources keep the
+   * last known state instead of disappearing, which would resolve their alerts.
+   */
+  incompleteKinds?: ResourceKind[];
 }
 
 /* ------------------------------------------------------------------------- */
@@ -278,6 +285,17 @@ export interface IntegrationProvider {
     config: Record<string, unknown>;
     credentials: Record<string, unknown>;
   }): ValidationResult;
+
+  /**
+   * Whether a changed configuration would send stored secrets somewhere else,
+   * or over a weaker connection. The core then asks for the secrets again, so
+   * an operator who cannot read them cannot redirect them to an own server.
+   * Without this method every configuration change counts.
+   */
+  redirectsSecrets?(
+    before: Record<string, unknown>,
+    after: Record<string, unknown>,
+  ): boolean;
 
   /**
    * Attempt a real connection using the supplied (not yet saved) credentials.

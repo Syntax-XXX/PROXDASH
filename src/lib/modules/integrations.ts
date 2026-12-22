@@ -1,7 +1,9 @@
 import "server-only";
+import { isDeepStrictEqual } from "node:util";
 import { query } from "@/lib/db/pool";
-import { decryptJson, encryptJson } from "@/lib/crypto/secrets";
-import { getModule, listModules, requireModule } from "@/lib/modules/registry";
+import { DecryptionError, decryptJson, encryptJson } from "@/lib/crypto/secrets";
+import { getModule, listModules } from "@/lib/modules/registry";
+import { mergeCredentials } from "@/lib/modules/stored-secrets";
 import type {
   HealthReport,
   IntegrationProvider,
@@ -120,37 +122,48 @@ export async function getInstance(
   return rows[0] ?? null;
 }
 
-/** Decrypt stored credentials. Server-only; never serialize the result. */
-export async function getInstanceCredentials(
-  id: string,
-): Promise<Record<string, unknown>> {
+/** Decrypt stored credentials. Throws `DecryptionError`; never serialize the result. */
+async function loadCredentials(id: string): Promise<Record<string, unknown>> {
   const rows = await query<{ credentials_encrypted: string | null }>(
     `select credentials_encrypted from integration_instances where id = $1`,
     [id],
   );
   const payload = rows[0]?.credentials_encrypted;
-  if (!payload) return {};
+  return payload ? decryptJson<Record<string, unknown>>(payload) : {};
+}
+
+/** For display: unreadable credentials count as not set. */
+export async function getInstanceCredentials(id: string): Promise<Record<string, unknown>> {
   try {
-    return decryptJson<Record<string, unknown>>(payload);
+    return await loadCredentials(id);
   } catch (err) {
-    console.error(
-      `[integration] could not decrypt credentials for instance ${id}:`,
-      err instanceof Error ? err.message : err,
-    );
+    if (!(err instanceof DecryptionError)) throw err;
+    console.error(`[integration] instance ${id}: ${err.message}`);
     return {};
   }
+}
+
+function moduleFor(moduleId: string): IntegrationProvider {
+  const mod = getModule(moduleId);
+  if (!mod) throw new ValidationError({ moduleId: `Unknown integration module: ${moduleId}` });
+  return mod;
 }
 
 /** Build the context passed to provider methods, decrypting credentials. */
 export async function buildProviderContext(
   row: IntegrationInstanceRow,
-  signal?: AbortSignal,
+  options: {
+    signal?: AbortSignal;
+    /** Validated settings to use instead of the stored ones. */
+    overrides?: { config: Record<string, unknown>; credentials: Record<string, unknown> };
+  } = {},
 ): Promise<ProviderContext> {
-  const credentials = await getInstanceCredentials(row.id);
+  const { signal, overrides } = options;
+  const credentials = overrides?.credentials ?? (await loadCredentials(row.id));
   return {
     instanceId: row.id,
     instanceName: row.name,
-    config: row.config,
+    config: overrides?.config ?? row.config,
     credentials,
     logger,
     signal,
@@ -169,7 +182,7 @@ export interface CreateInstanceInput {
 export async function createInstance(
   input: CreateInstanceInput,
 ): Promise<IntegrationInstanceRow> {
-  const mod = requireModule(input.moduleId);
+  const mod = moduleFor(input.moduleId);
   const validation = mod.validateConfig({
     config: input.config,
     credentials: input.credentials,
@@ -187,7 +200,7 @@ export async function createInstance(
     [
       input.moduleId,
       input.name,
-      JSON.stringify(input.config),
+      JSON.stringify(validation.config ?? input.config),
       encryptJson(input.credentials),
       input.enabled ?? true,
       input.pollIntervalSeconds ?? null,
@@ -205,6 +218,33 @@ export interface UpdateInstanceInput {
   pollIntervalSeconds?: number | null;
 }
 
+/**
+ * Settings of a saved instance with a form applied on top, validated. Stored
+ * secrets are only carried over while they still go to the same address.
+ */
+export async function resolveSettings(
+  existing: IntegrationInstanceRow,
+  input: Pick<UpdateInstanceInput, "config" | "credentials">,
+): Promise<{ config: Record<string, unknown>; credentials: Record<string, unknown> }> {
+  const mod = moduleFor(existing.module_id);
+  let config = input.config ?? existing.config;
+  const redirected = mod.redirectsSecrets
+    ? mod.redirectsSecrets(existing.config, config)
+    : !isDeepStrictEqual(existing.config, config);
+  const merged = mergeCredentials({
+    fields: mod.manifest.credentialFields,
+    stored: await getInstanceCredentials(existing.id),
+    submitted: input.credentials,
+    redirected,
+  });
+  if (!merged.ok) throw new ValidationError(merged.errors);
+
+  const validation = mod.validateConfig({ config, credentials: merged.credentials });
+  if (!validation.ok) throw new ValidationError(validation.errors ?? {});
+  config = validation.config ?? config;
+  return { config, credentials: merged.credentials };
+}
+
 export async function updateInstance(
   id: string,
   input: UpdateInstanceInput,
@@ -212,26 +252,13 @@ export async function updateInstance(
   const existing = await getInstance(id);
   if (!existing) throw new NotFoundError("Integration not found.");
 
-  const mod = requireModule(existing.module_id);
-  const nextConfig = input.config ?? existing.config;
-  // Merge so an unchanged secret field is not wiped when the form omits it.
-  const currentCredentials = await getInstanceCredentials(id);
-  const nextCredentials =
-    input.credentials === undefined
-      ? currentCredentials
-      : { ...currentCredentials, ...input.credentials };
-
-  const validation = mod.validateConfig({
-    config: nextConfig,
-    credentials: nextCredentials,
-  });
-  if (!validation.ok) throw new ValidationError(validation.errors ?? {});
+  const settings = input.config || input.credentials ? await resolveSettings(existing, input) : null;
 
   const rows = await query<IntegrationInstanceRow>(
     `update integration_instances
         set name = coalesce($2, name),
-            config = $3,
-            credentials_encrypted = $4,
+            config = coalesce($3, config),
+            credentials_encrypted = coalesce($4, credentials_encrypted),
             enabled = coalesce($5, enabled),
             poll_interval_seconds = $6,
             updated_at = now()
@@ -242,8 +269,8 @@ export async function updateInstance(
     [
       id,
       input.name ?? null,
-      JSON.stringify(nextConfig),
-      encryptJson(nextCredentials),
+      settings ? JSON.stringify(settings.config) : null,
+      settings && input.credentials ? encryptJson(settings.credentials) : null,
       input.enabled ?? null,
       input.pollIntervalSeconds === undefined
         ? existing.poll_interval_seconds
@@ -344,7 +371,7 @@ export async function setModuleEnabled(
   moduleId: string,
   enabled: boolean,
 ): Promise<void> {
-  requireModule(moduleId);
+  moduleFor(moduleId);
   await query(
     `insert into modules (module_id, enabled, version)
      values ($1, $2, $3)

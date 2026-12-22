@@ -340,6 +340,87 @@ function defineChecks(db: Client, ids: Record<Role, string>, cookies: Record<Rol
       assert.equal(res.status, 422);
     }
   });
+
+  check("a new address needs the integration secret again", async () => {
+    const as = { cookie: cookies.operator };
+    const config = { host: "127.0.0.1:2", port: 8006, authMethod: "token" };
+    const created = await call("POST", "/api/integrations", {
+      ...as,
+      body: {
+        moduleId: "proxmox",
+        name: `http-check ${run}`,
+        config,
+        credentials: { username: "monitor@pve", tokenId: "t", tokenSecret: "top-secret-value" },
+        enabled: false,
+      },
+    });
+    const text = await created.text();
+    assert.equal(created.status, 201, text);
+    assert.ok(!text.includes("top-secret-value"));
+    const { instance } = JSON.parse(text);
+    assert.deepEqual([instance.config.host, instance.config.port], ["127.0.0.1", 2]);
+    const url = `/api/integrations/${instance.id}`;
+    const secret = async () =>
+      (await db.query(`select credentials_encrypted from integration_instances where id = $1`, [instance.id]))
+        .rows[0].credentials_encrypted;
+    try {
+      const before = await secret();
+      const evil = { ...instance.config, host: "evil.example" };
+      for (const target of [url, `${url}/test`]) {
+        const res = await call(target === url ? "PATCH" : "POST", target, { ...as, body: { config: evil } });
+        assert.equal(res.status, 422, target);
+        assert.ok((await res.json()).fieldErrors.tokenSecret, target);
+      }
+      const unchanged = await call("PATCH", url, { ...as, body: { name: "x", config: instance.config } });
+      assert.equal(unchanged.status, 200);
+      assert.equal(await secret(), before);
+      const withSecret = await call("PATCH", url, {
+        ...as,
+        body: { config: evil, credentials: { tokenSecret: "other" } },
+      });
+      assert.equal(withSecret.status, 200);
+    } finally {
+      await call("DELETE", url, as);
+    }
+  });
+
+  check("a new address needs the notification secret again; viewers see no address", async () => {
+    const as = { cookie: cookies.operator };
+    const bad = await call("POST", "/api/notifications", {
+      ...as,
+      body: { name: "x", type: "discord", credentials: { webhookUrl: "discord.com/api/webhooks/secret" } },
+    });
+    assert.equal(bad.status, 422);
+    const created = await call("POST", "/api/notifications", {
+      ...as,
+      body: {
+        name: `http-check ${run}`,
+        type: "webhook",
+        config: { url: "http://127.0.0.1:2/hidden-path" },
+        credentials: { bearerToken: "top-secret-value" },
+        enabled: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    const { channel } = await created.json();
+    const url = `/api/notifications/${channel.id}`;
+    try {
+      const patch = (body: unknown) => call("PATCH", url, { ...as, body }).then((r) => r.status);
+      assert.equal(await patch({ config: { url: "https://evil.example/" } }), 422);
+      assert.equal(await patch({ name: "renamed", enabled: false }), 200);
+      const seen = (role: Role) =>
+        call("GET", "/api/notifications", { cookie: cookies[role] }).then((r) => r.text());
+      assert.ok(!(await seen("viewer")).includes("hidden-path"));
+      const editor = await seen("operator");
+      assert.ok(editor.includes("hidden-path") && !editor.includes("top-secret-value"));
+      assert.equal(
+        await patch({ config: { url: "https://example.com/" }, credentials: { bearerToken: "n" } }),
+        200,
+      );
+    } finally {
+      await call("DELETE", url, as);
+    }
+  });
 }
 
 main().catch((err) => {

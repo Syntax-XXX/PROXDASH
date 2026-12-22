@@ -20,6 +20,7 @@ export const dynamic = "force-dynamic";
  */
 export default async function SettingsPage() {
   const user = await requirePageUser();
+  const canEdit = roleHasPermission(user.role, "settings:write");
   const canManageUsers = roleHasPermission(user.role, "user:read");
 
   const [settings, channels, size, poller] = await Promise.all([
@@ -69,7 +70,8 @@ export default async function SettingsPage() {
           name: c.name,
           type: c.type,
           enabled: c.enabled,
-          config: c.config,
+          // An ntfy topic or webhook address works like a password.
+          config: canEdit ? c.config : {},
           minSeverity: c.min_severity,
           credentialsSet: c.credentialsSet,
           lastDeliveryAt: c.last_delivery_at?.toISOString() ?? null,

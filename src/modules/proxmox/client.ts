@@ -1,6 +1,7 @@
 import "server-only";
 import https from "node:https";
 import http from "node:http";
+import { isIPv6 } from "node:net";
 import { URL } from "node:url";
 
 /**
@@ -38,6 +39,8 @@ export interface ProxmoxClientOptions {
   /** Skip certificate verification. Opt-in per instance, off by default. */
   insecureTls?: boolean;
   timeoutMs?: number;
+  /** Ends all requests, for example when a collection takes too long. */
+  signal?: AbortSignal;
 }
 
 export class ProxmoxApiError extends Error {
@@ -54,11 +57,18 @@ export class ProxmoxApiError extends Error {
 interface RawResponse {
   status: number;
   body: string;
-  headers: http.IncomingHttpHeaders;
+  /** HTTP reason phrase; Proxmox puts its error text there. */
+  reason: string;
 }
 
 const DEFAULT_PORT = 8006;
 const DEFAULT_TIMEOUT_MS = 15_000;
+/** Far above any real answer; a wrong address must not fill the memory. */
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
+
+function errorText(res: RawResponse): string {
+  return `HTTP ${res.status}${res.reason ? `: ${res.reason.slice(0, 200)}` : ""}`;
+}
 
 export class ProxmoxClient {
   private readonly baseUrl: string;
@@ -66,13 +76,12 @@ export class ProxmoxClient {
   private readonly agent: https.Agent;
   private readonly timeoutMs: number;
   /** Ticket session state, populated lazily for password auth. */
-  private ticket?: { ticket: string; csrfToken: string; expiresAt: number };
+  private ticket?: Promise<{ cookie: string; csrf: string }>;
 
   constructor(private readonly opts: ProxmoxClientOptions) {
     const port = opts.port ?? DEFAULT_PORT;
     const scheme = port === 80 ? "http" : "https";
-    // Accept a host that already includes a scheme.
-    const hostname = opts.host.replace(/^https?:\/\//, "").replace(/\/+$/, "");
+    const hostname = isIPv6(opts.host) ? `[${opts.host}]` : opts.host;
     this.baseUrl = `${scheme}://${hostname}:${port}/api2/json`;
     this.credentials = opts.credentials;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -81,6 +90,11 @@ export class ProxmoxClient {
       maxSockets: 8,
       rejectUnauthorized: !opts.insecureTls,
     });
+  }
+
+  /** Close idle connections. The client must not be used afterwards. */
+  close(): void {
+    this.agent.destroy();
   }
 
   /** `user@realm!tokenid` — the identity used by token authentication. */
@@ -98,12 +112,12 @@ export class ProxmoxClient {
 
   private async authenticate(): Promise<{ cookie?: string; csrf?: string }> {
     if (this.isTokenAuth()) return {};
-    if (this.ticket && this.ticket.expiresAt > Date.now()) {
-      return {
-        cookie: `PVEAuthCookie=${this.ticket.ticket}`,
-        csrf: this.ticket.csrfToken,
-      };
-    }
+    // Parallel requests share one sign-in. A client lives for one collection,
+    // far shorter than the two hours a ticket is valid.
+    return (this.ticket ??= this.requestTicket());
+  }
+
+  private async requestTicket(): Promise<{ cookie: string; csrf: string }> {
     const { username, password } = this.credentials;
     if (!username || !password) {
       throw new ProxmoxApiError(
@@ -119,7 +133,7 @@ export class ProxmoxClient {
     const parsed = this.parseEnvelope<{
       ticket?: string;
       CSRFPreventionToken?: string;
-    }>(res);
+    } | null>(res);
 
     if (!parsed?.ticket) {
       throw new ProxmoxApiError(
@@ -127,15 +141,9 @@ export class ProxmoxClient {
         res.status,
       );
     }
-    // Proxmox tickets are valid for two hours; refresh well before that.
-    this.ticket = {
-      ticket: parsed.ticket,
-      csrfToken: parsed.CSRFPreventionToken ?? "",
-      expiresAt: Date.now() + 90 * 60 * 1000,
-    };
     return {
       cookie: `PVEAuthCookie=${parsed.ticket}`,
-      csrf: parsed.CSRFPreventionToken,
+      csrf: parsed.CSRFPreventionToken ?? "",
     };
   }
 
@@ -153,57 +161,66 @@ export class ProxmoxClient {
     const isHttps = url.protocol === "https:";
     const transport = isHttps ? https : http;
 
+    // One deadline for the whole request: an upstream that sends a byte now and
+    // then would keep an idle timeout from ever firing.
+    const deadline = AbortSignal.timeout(this.timeoutMs);
+    const signal = this.opts.signal ? AbortSignal.any([deadline, this.opts.signal]) : deadline;
+
     return new Promise<RawResponse>((resolve, reject) => {
       const req = transport.request(
         {
           method,
-          hostname: url.hostname,
+          hostname: url.hostname.replace(/^\[|\]$/g, ""),
           port: url.port,
           path: url.pathname + url.search,
           headers,
           agent: isHttps ? this.agent : undefined,
           // Never let a redirect silently forward credentials elsewhere.
-          timeout: this.timeoutMs,
+          signal,
         },
         (res) => {
           const chunks: Buffer[] = [];
-          res.on("data", (c: Buffer) => chunks.push(c));
+          let size = 0;
+          res.on("data", (c: Buffer) => {
+            size += c.length;
+            if (size > MAX_RESPONSE_BYTES) {
+              req.destroy(new ProxmoxApiError("The response is too large."));
+            }
+            chunks.push(c);
+          });
+          res.on("error", (err) => reject(this.describe(err, url, signal)));
           res.on("end", () =>
             resolve({
               status: res.statusCode ?? 0,
               body: Buffer.concat(chunks).toString("utf8"),
-              headers: res.headers,
+              reason: res.statusMessage ?? "",
             }),
           );
         },
       );
-      req.on("timeout", () => {
-        req.destroy(
-          new ProxmoxApiError(
-            `Request timed out after ${this.timeoutMs}ms`,
-            undefined,
-            url.toString(),
-          ),
-        );
-      });
-      req.on("error", (err) => {
-        if (err instanceof ProxmoxApiError) return reject(err);
-        const code = (err as NodeJS.ErrnoException).code;
-        const hint =
-          code === "ENOTFOUND"
-            ? "hostname could not be resolved"
-            : code === "ECONNREFUSED"
-              ? "connection refused — check host and port"
-              : code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
-                  code === "SELF_SIGNED_CERT_IN_CHAIN" ||
-                  code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE"
-                ? "TLS certificate could not be verified — enable 'Allow self-signed certificate' for this connection if the endpoint is trusted"
-                : err.message;
-        reject(new ProxmoxApiError(hint, undefined, url.toString()));
-      });
+      req.on("error", (err) => reject(this.describe(err, url, signal)));
       if (body) req.write(body);
       req.end();
     });
+  }
+
+  private describe(err: Error, url: URL, signal: AbortSignal): ProxmoxApiError {
+    if (err instanceof ProxmoxApiError) return err;
+    const code = (err as NodeJS.ErrnoException).code;
+    const hint = signal.aborted
+      ? this.opts.signal?.aborted
+        ? "collection took too long and was stopped"
+        : `no complete answer within ${this.timeoutMs / 1000} s`
+      : code === "ENOTFOUND"
+        ? "hostname could not be resolved"
+        : code === "ECONNREFUSED"
+          ? "connection refused — check host and port"
+          : code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+              code === "SELF_SIGNED_CERT_IN_CHAIN" ||
+              code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE"
+            ? "TLS certificate could not be verified — enable 'Allow self-signed certificate' for this connection if the endpoint is trusted"
+            : err.message;
+    return new ProxmoxApiError(hint, undefined, url.toString());
   }
 
   /** Unwrap the Proxmox `{ "data": ... }` envelope and surface API errors. */
@@ -212,6 +229,7 @@ export class ProxmoxClient {
     try {
       json = JSON.parse(res.body);
     } catch {
+      if (res.status >= 400) throw new ProxmoxApiError(errorText(res), res.status);
       throw new ProxmoxApiError(
         `Unexpected non-JSON response (HTTP ${res.status}). Is this the Proxmox API port?`,
         res.status,
@@ -223,8 +241,8 @@ export class ProxmoxClient {
           ? JSON.stringify((json as { errors: unknown }).errors)
           : typeof json === "object" && json && "message" in json
             ? String((json as { message: unknown }).message)
-            : `HTTP ${res.status}`;
-      throw new ProxmoxApiError(message, res.status);
+            : errorText(res);
+      throw new ProxmoxApiError(message.slice(0, 500), res.status);
     }
     if (
       typeof json === "object" &&

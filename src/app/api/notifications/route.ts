@@ -6,13 +6,17 @@ import {
   listChannels,
   NOTIFICATION_PROVIDERS,
 } from "@/lib/alerts/notifications";
+import { roleHasPermission } from "@/lib/auth/password";
 import { recordAudit } from "@/lib/audit/log";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 /** Channels plus the provider catalog the form is built from. */
-export const GET = withAuth({ permission: "settings:read" }, async () => {
+export const GET = withAuth({ permission: "settings:read" }, async (_r, ctx) => {
+  // An ntfy topic or a webhook address works like a password: whoever knows it
+  // can send to it. Read-only accounts see the channel, but not its address.
+  const mayEdit = roleHasPermission(ctx.user.role, "settings:write");
   const channels = await listChannels();
   return NextResponse.json({
     channels: channels.map((c) => ({
@@ -20,7 +24,7 @@ export const GET = withAuth({ permission: "settings:read" }, async () => {
       name: c.name,
       type: c.type,
       enabled: c.enabled,
-      config: c.config,
+      config: mayEdit ? c.config : {},
       minSeverity: c.min_severity,
       credentialsSet: c.credentialsSet,
       lastDeliveryAt: c.last_delivery_at?.toISOString() ?? null,

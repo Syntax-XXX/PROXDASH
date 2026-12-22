@@ -30,6 +30,10 @@ export const env = {
   get encryptionKey() {
     return required("APP_ENCRYPTION_KEY");
   },
+  /** Key in use before the last rotation; only used to read old values. */
+  get previousEncryptionKey() {
+    return process.env.APP_ENCRYPTION_KEY_PREVIOUS || undefined;
+  },
   get appUrl() {
     return process.env.APP_URL ?? "http://localhost:3000";
   },

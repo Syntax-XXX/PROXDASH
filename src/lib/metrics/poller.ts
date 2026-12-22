@@ -130,7 +130,7 @@ async function pollInstance(row: IntegrationInstanceRow): Promise<PollResult> {
   const timeout = setTimeout(() => controller.abort(), 60_000);
 
   try {
-    const ctx = await buildProviderContext(row, controller.signal);
+    const ctx = await buildProviderContext(row, { signal: controller.signal });
     const snapshot = await mod.collect(ctx);
     const now = new Date();
 

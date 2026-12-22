@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { parseJson, withAuth } from "@/lib/api/handler";
-import { requireModule } from "@/lib/modules/registry";
+import { ValidationError } from "@/lib/modules/integrations";
+import { getModule } from "@/lib/modules/registry";
 import type { ProviderContext, ProviderLogger } from "@/lib/modules/types";
 
 export const runtime = "nodejs";
@@ -27,7 +28,8 @@ const schema = z.object({
  */
 export const POST = withAuth({ permission: "integration:write" }, async (request) => {
   const input = await parseJson(request, schema);
-  const mod = requireModule(input.moduleId);
+  const mod = getModule(input.moduleId);
+  if (!mod) throw new ValidationError({ moduleId: "Unknown integration module." });
 
   const validation = mod.validateConfig({
     config: input.config,
@@ -43,7 +45,7 @@ export const POST = withAuth({ permission: "integration:write" }, async (request
   const ctx: ProviderContext = {
     instanceId: "test",
     instanceName: "Connection test",
-    config: input.config,
+    config: validation.config ?? input.config,
     credentials: input.credentials,
     logger,
   };

@@ -182,6 +182,7 @@ async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
 export const exampleModule: IntegrationProvider = {
   manifest,
   validateConfig,
+  redirectsSecrets: (before, after) => before.url !== after.url,
   testConnection: probe,
   checkHealth: probe,
   collect,

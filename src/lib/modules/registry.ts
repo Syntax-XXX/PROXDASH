@@ -46,11 +46,6 @@ export function getModule(moduleId: string): IntegrationProvider | undefined {
   return byId.get(moduleId);
 }
 
-export function requireModule(moduleId: string): IntegrationProvider {
-  const mod = byId.get(moduleId);
-  if (!mod) throw new Error(`Unknown integration module: ${moduleId}`);
-  return mod;
-}
 
 export function moduleManifests(): ModuleManifest[] {
   return listModules().map((m) => m.manifest);

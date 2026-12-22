@@ -1,10 +1,12 @@
 import { NextResponse } from "next/server";
-import { withAuth } from "@/lib/api/handler";
+import { z } from "zod";
+import { readJson, withAuth } from "@/lib/api/handler";
 import {
   buildProviderContext,
   getInstance,
   NotFoundError,
   recordHealth,
+  resolveSettings,
 } from "@/lib/modules/integrations";
 import { getModule } from "@/lib/modules/registry";
 
@@ -12,10 +14,23 @@ export const runtime = "nodejs";
 
 type Params = { params: Promise<{ id: string }> };
 
-/** Re-test a saved connection and persist the resulting health state. */
+const schema = z
+  .object({
+    config: z.record(z.string(), z.unknown()).optional(),
+    credentials: z.record(z.string(), z.unknown()).optional(),
+  })
+  .nullable();
+
+/**
+ * Test a saved connection.
+ *
+ * Without a body it tests what is stored and records the resulting health. With
+ * a body it tests the submitted form on top of the stored settings and records
+ * nothing, because those settings are not in use yet.
+ */
 export const POST = withAuth<[Params]>(
   { permission: "integration:write" },
-  async (_r, _ctx, { params }) => {
+  async (request, _ctx, { params }) => {
     const { id } = await params;
     const row = await getInstance(id);
     if (!row) throw new NotFoundError("Integration not found.");
@@ -30,9 +45,13 @@ export const POST = withAuth<[Params]>(
         { status: 400 },
       );
     }
-    const ctx = await buildProviderContext(row);
+    const input = schema.parse(await readJson(request));
+    const unsaved = input?.config || input?.credentials ? await resolveSettings(row, input) : null;
+    const ctx = unsaved
+      ? await buildProviderContext(row, { overrides: unsaved })
+      : await buildProviderContext(row);
     const health = await mod.testConnection(ctx);
-    await recordHealth(id, health);
+    if (!unsaved) await recordHealth(id, health);
     return NextResponse.json({ ok: health.status === "healthy", ...health });
   },
 );

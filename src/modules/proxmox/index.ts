@@ -9,6 +9,7 @@ import {
   type ProxmoxRrdPoint,
   type ProxmoxTimeframe,
 } from "./client";
+import { parseEndpoint } from "./endpoint";
 import { normalizeProxmoxHistory } from "./history";
 import type {
   CollectedSnapshot,
@@ -21,6 +22,7 @@ import type {
   NormalizedEvent,
   NormalizedResource,
   ProviderContext,
+  ResourceKind,
   ValidationResult,
 } from "@/lib/modules/types";
 
@@ -35,7 +37,7 @@ const configFields: FieldDescriptor[] = [
     type: "text",
     required: true,
     placeholder: "pve.example.com or 10.0.0.10",
-    help: "Hostname or IP of any cluster node. One node is enough to read the whole cluster.",
+    help: "Hostname or IP of any cluster node; host:port works too. One node is enough to read the whole cluster.",
   },
   {
     name: "port",
@@ -165,9 +167,12 @@ interface ProxmoxCreds {
 }
 
 function readConfig(config: Record<string, unknown>): ProxmoxConfig {
+  const endpoint = parseEndpoint(config.host, config.port);
+  // Only a connection saved by an older version can get here with a bad address.
+  if (!endpoint.ok) throw new ProxmoxApiError(endpoint.error);
   return {
-    host: String(config.host ?? "").trim(),
-    port: Number(config.port ?? 8006) || 8006,
+    host: endpoint.host,
+    port: endpoint.port,
     realm: String(config.realm ?? "pam"),
     authMethod: config.authMethod === "password" ? "password" : "token",
     insecureTls: config.insecureTls === true,
@@ -204,6 +209,19 @@ function buildIdentity(cfg: ProxmoxConfig, creds: ProxmoxCreds): string | undefi
   return creds.tokenId ? `${withRealm}!${creds.tokenId}` : withRealm;
 }
 
+/** Call `run` with a client whose connections are closed afterwards. */
+async function withClient<T>(
+  ctx: ProviderContext,
+  run: (client: ProxmoxClient) => Promise<T>,
+): Promise<T> {
+  const client = createClient(ctx);
+  try {
+    return await run(client);
+  } finally {
+    client.close();
+  }
+}
+
 function createClient(ctx: ProviderContext): ProxmoxClient {
   const cfg = readConfig(ctx.config);
   const creds = readCreds(ctx.credentials);
@@ -212,6 +230,7 @@ function createClient(ctx: ProviderContext): ProxmoxClient {
     host: cfg.host,
     port: cfg.port,
     insecureTls: cfg.insecureTls,
+    signal: ctx.signal,
     credentials:
       cfg.authMethod === "password"
         ? { username: identity ?? creds.username, password: creds.password }
@@ -550,8 +569,12 @@ export function timeframeForRange(from: Date, to: Date): ProxmoxTimeframe {
   return "year";
 }
 
-async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
-  const client = createClient(ctx);
+const collect = (ctx: ProviderContext) => withClient(ctx, (client) => collectWith(client, ctx));
+
+async function collectWith(
+  client: ProxmoxClient,
+  ctx: ProviderContext,
+): Promise<CollectedSnapshot> {
   const now = Date.now();
   const events: NormalizedEvent[] = [];
   const resources: NormalizedResource[] = [];
@@ -577,16 +600,24 @@ async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
         ]);
         return { name, online: true, status, rrd, entry };
       } catch (err) {
-        // One unreachable node must not fail the whole poll.
+        // One unreachable node must not fail the whole poll. A refusal (for
+        // example a missing permission) is an answer, so the node is not down.
+        const answered =
+          err instanceof ProxmoxApiError &&
+          err.status !== undefined &&
+          err.status >= 400 &&
+          err.status < 500;
         events.push({
           severity: "warning",
           category: "integration",
-          title: `Node ${name} did not respond`,
+          title: answered
+            ? `Node ${name} refused the status request`
+            : `Node ${name} did not respond`,
           message: failureMessage(err),
           scopeId: name,
           fingerprint: `proxmox:node-unreachable:${name}`,
         });
-        return { name, online: false, status: undefined, rrd: [] as ProxmoxRrdPoint[], entry };
+        return { name, online: answered, status: undefined, rrd: [] as ProxmoxRrdPoint[], entry };
       }
     }),
   );
@@ -601,10 +632,13 @@ async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
   }
 
   // 3. Guests and storage across the cluster in a single call.
+  // Kinds that could not be read completely; the core keeps their last state.
+  const incompleteKinds: ResourceKind[] = [];
   let clusterResources: ProxmoxClusterResource[] = [];
   try {
     clusterResources = await client.getClusterResources();
   } catch (err) {
+    incompleteKinds.push("vm", "container");
     events.push({
       severity: "warning",
       category: "integration",
@@ -633,7 +667,16 @@ async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
     onlineNodes.map(async (entry) => {
       try {
         return await client.getNodeStorage(entry.name);
-      } catch {
+      } catch (err) {
+        if (!incompleteKinds.includes("storage")) incompleteKinds.push("storage");
+        events.push({
+          severity: "warning",
+          category: "integration",
+          title: `Could not read the storage of node ${entry.name}`,
+          message: failureMessage(err),
+          scopeId: entry.name,
+          fingerprint: `proxmox:storage-failed:${entry.name}`,
+        });
         return [];
       }
     }),
@@ -671,17 +714,15 @@ async function collect(ctx: ProviderContext): Promise<CollectedSnapshot> {
     { metric: "node_online_count", value: onlineCount, unit: "" },
   ];
 
-  return { resources, metrics: rollup, events };
+  return { resources, metrics: rollup, events, incompleteKinds };
 }
 
 async function testConnection(ctx: ProviderContext): Promise<HealthReport> {
   const started = Date.now();
   try {
-    const client = createClient(ctx);
-    const [version, cluster] = await Promise.all([
-      client.getVersion(),
-      client.getClusterStatus(),
-    ]);
+    const [version, cluster] = await withClient(ctx, (client) =>
+      Promise.all([client.getVersion(), client.getClusterStatus()]),
+    );
     const nodes = cluster.filter((e) => e.type === "node");
     const online = nodes.filter((e) => flag(e.online) === true).length;
     return {
@@ -710,8 +751,7 @@ async function testConnection(ctx: ProviderContext): Promise<HealthReport> {
 async function checkHealth(ctx: ProviderContext): Promise<HealthReport> {
   const started = Date.now();
   try {
-    const client = createClient(ctx);
-    const cluster = await client.getClusterStatus();
+    const cluster = await withClient(ctx, (client) => client.getClusterStatus());
     const nodes = cluster.filter((e) => e.type === "node");
     const offline = nodes.filter((e) => flag(e.online) !== true);
     const quorate = flag(cluster.find((e) => e.type === "cluster")?.quorate);
@@ -745,17 +785,14 @@ function validateConfig(input: {
   credentials: Record<string, unknown>;
 }): ValidationResult {
   const errors: Record<string, string> = {};
-  const cfg = readConfig(input.config);
+  const endpoint = parseEndpoint(input.config.host, input.config.port);
+  if (!endpoint.ok) errors[endpoint.field] = endpoint.error;
+  const config = endpoint.ok
+    ? { ...input.config, host: endpoint.host, port: endpoint.port }
+    : { ...input.config, host: "invalid", port: undefined };
+  const cfg = readConfig(config);
   const creds = readCreds(input.credentials);
 
-  if (!cfg.host) {
-    errors.host = "Host is required.";
-  } else if (!/^[A-Za-z0-9._-]+$/.test(cfg.host.replace(/^https?:\/\//, "").replace(/:\d+$/, ""))) {
-    errors.host = "Host must be a hostname or IP address, without a path.";
-  }
-  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) {
-    errors.port = "Port must be between 1 and 65535.";
-  }
   if (cfg.authMethod === "token") {
     if (!creds.tokenSecret) errors.tokenSecret = "Token secret is required for token authentication.";
     if (!creds.username) errors.username = "Token owner, e.g. monitor@pve, is required.";
@@ -766,14 +803,31 @@ function validateConfig(input: {
     if (!creds.username) errors.username = "Username is required.";
     if (!creds.password) errors.password = "Password is required.";
   }
-  return { ok: Object.keys(errors).length === 0, errors };
+  return { ok: Object.keys(errors).length === 0, errors, config };
 }
 
-async function fetchHistory(
-  ctx: ProviderContext,
+/** The token goes to host and port; without verification, to anyone in between. */
+function redirectsSecrets(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+): boolean {
+  const from = parseEndpoint(before.host, before.port);
+  const to = parseEndpoint(after.host, after.port);
+  if (!from.ok || !to.ok) return true;
+  return (
+    from.host !== to.host ||
+    from.port !== to.port ||
+    (after.insecureTls === true && before.insecureTls !== true)
+  );
+}
+
+const fetchHistory = (ctx: ProviderContext, query: HistoryQuery) =>
+  withClient(ctx, (client) => historyWith(client, query));
+
+async function historyWith(
+  client: ProxmoxClient,
   query: HistoryQuery,
 ): Promise<HistorySeries[]> {
-  const client = createClient(ctx);
   const timeframe = timeframeForRange(query.from, query.to);
 
   // A node's scope id is the node name; guests and storage carry a prefix.
@@ -807,6 +861,7 @@ async function fetchHistory(
 export const proxmoxModule: IntegrationProvider = {
   manifest,
   validateConfig,
+  redirectsSecrets,
   testConnection,
   checkHealth,
   collect,

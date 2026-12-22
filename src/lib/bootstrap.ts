@@ -1,6 +1,7 @@
 import "server-only";
 import { query } from "@/lib/db/pool";
 import { hashPassword } from "@/lib/auth/password";
+import { rotateStoredSecrets } from "@/lib/crypto/rotate";
 import { env } from "@/lib/env";
 import { syncModuleRegistry } from "@/lib/modules/integrations";
 
@@ -34,6 +35,13 @@ export async function hasUsers(): Promise<boolean> {
 async function bootstrap(): Promise<boolean> {
   try {
     await syncModuleRegistry();
+    if (env.previousEncryptionKey) {
+      const { rotated, unreadable } = await rotateStoredSecrets();
+      console.info(
+        `[crypto] key rotation: ${rotated} re-encrypted, ${unreadable} unreadable.` +
+          (unreadable === 0 ? " APP_ENCRYPTION_KEY_PREVIOUS can be removed." : ""),
+      );
+    }
 
     if (await hasUsers()) return true;
 

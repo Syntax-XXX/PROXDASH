@@ -1,7 +1,8 @@
 import "server-only";
 import { decryptJson, encryptJson } from "@/lib/crypto/secrets";
 import { query } from "@/lib/db/pool";
-import { NotFoundError } from "@/lib/modules/integrations";
+import { NotFoundError, ValidationError } from "@/lib/modules/integrations";
+import { mergeCredentials } from "@/lib/modules/stored-secrets";
 import { encodeHeader } from "./smtp";
 
 /**
@@ -54,6 +55,11 @@ export interface NotificationProvider {
   icon: string;
   configFields: ChannelFieldDescriptor[];
   credentialFields: ChannelFieldDescriptor[];
+  /**
+   * Configuration that decides where the stored secrets are sent, or how well
+   * they are protected on the way. Changing it requires entering them again.
+   */
+  addressFields: string[];
   send(
     config: Record<string, unknown>,
     credentials: Record<string, unknown>,
@@ -64,6 +70,17 @@ export interface NotificationProvider {
 /* ------------------------------------------------------------------------- */
 /* Providers                                                                  */
 /* ------------------------------------------------------------------------- */
+
+/**
+ * Describe a failed request. The message of an invalid URL contains the URL, and
+ * a Discord webhook URL is a secret, so messages are never passed on as they are.
+ */
+function requestError(err: unknown): string {
+  if (!(err instanceof Error)) return "Request failed.";
+  if (err.name === "TimeoutError") return "No answer within 10 seconds.";
+  const code = (err.cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" ? `Request failed (${code}).` : "Request failed.";
+}
 
 const SEVERITY_COLOR: Record<string, number> = {
   info: 0x3b82f6,
@@ -96,6 +113,7 @@ const discordProvider: NotificationProvider = {
       help: "Channel settings → Integrations → Webhooks. Stored encrypted.",
     },
   ],
+  addressFields: [],
   async send(_config, credentials, payload) {
     const url = String(credentials.webhookUrl ?? "");
     if (!url) return { ok: false, error: "Webhook URL is not configured." };
@@ -139,7 +157,7 @@ const discordProvider: NotificationProvider = {
       }
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : "Request failed" };
+      return { ok: false, error: requestError(err) };
     }
   },
 };
@@ -176,6 +194,7 @@ const ntfyProvider: NotificationProvider = {
       help: "Optional, for servers that require authentication.",
     },
   ],
+  addressFields: ["server"],
   async send(config, credentials, payload) {
     const server = String(config.server ?? "https://ntfy.sh").replace(/\/+$/, "");
     const topic = String(config.topic ?? "");
@@ -200,7 +219,7 @@ const ntfyProvider: NotificationProvider = {
       if (!res.ok) return { ok: false, error: `ntfy responded with HTTP ${res.status}.` };
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : "Request failed" };
+      return { ok: false, error: requestError(err) };
     }
   },
 };
@@ -223,6 +242,7 @@ const webhookProvider: NotificationProvider = {
       help: "Optional. Sent as an Authorization header.",
     },
   ],
+  addressFields: ["url"],
   async send(config, credentials, payload) {
     const url = String(config.url ?? "");
     if (!url) return { ok: false, error: "URL is not configured." };
@@ -251,7 +271,7 @@ const webhookProvider: NotificationProvider = {
       if (!res.ok) return { ok: false, error: `Endpoint responded with HTTP ${res.status}.` };
       return { ok: true };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : "Request failed" };
+      return { ok: false, error: requestError(err) };
     }
   },
 };
@@ -289,6 +309,7 @@ const emailProvider: NotificationProvider = {
     { name: "username", label: "SMTP username", type: "text" },
     { name: "password", label: "SMTP password", type: "password", secret: true },
   ],
+  addressFields: ["host", "port", "security"],
   async send(config, credentials, payload) {
     const host = String(config.host ?? "");
     const from = String(config.from ?? "");
@@ -363,46 +384,117 @@ export interface ChannelRow {
   last_delivery_error: string | null;
 }
 
+/** Check a channel form and drop fields the provider does not know. */
+function validateChannel(
+  provider: NotificationProvider,
+  input: { config: Record<string, unknown>; credentials: Record<string, unknown> },
+): Record<string, unknown> {
+  const errors: Record<string, string> = {};
+  const config: Record<string, unknown> = {};
+  const check = (field: ChannelFieldDescriptor, raw: unknown): unknown => {
+    const value = raw === "" || raw === null || raw === undefined ? field.default : raw;
+    if (value === undefined) {
+      if (field.required) errors[field.name] = `${field.label} is required.`;
+      return undefined;
+    }
+    if (field.type === "number") {
+      const number = Number(value);
+      if (!Number.isInteger(number) || number < 1 || number > 65535) {
+        errors[field.name] = `${field.label} must be a number between 1 and 65535.`;
+      }
+      return number;
+    }
+    if (field.options && !field.options.some((option) => option.value === value)) {
+      errors[field.name] = `${field.label}: unknown value.`;
+    }
+    if (field.type === "url" || field.name === "webhookUrl") {
+      const url = URL.canParse(String(value)) ? new URL(String(value)) : null;
+      if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+        errors[field.name] = `${field.label} must be a complete http(s) address without a login.`;
+      }
+    }
+    return typeof value === "string" ? value.trim() : value;
+  };
+  for (const field of provider.configFields) {
+    const value = check(field, input.config[field.name]);
+    if (value !== undefined) config[field.name] = value;
+  }
+  for (const field of provider.credentialFields) check(field, input.credentials[field.name]);
+  if (Object.keys(errors).length > 0) throw new ValidationError(errors);
+  return config;
+}
+
+const UNREADABLE =
+  "Stored credentials could not be decrypted. Check APP_ENCRYPTION_KEY, or enter them again.";
+
+/** Stored credentials of a channel, or null when no known key decrypts them. */
+function readCredentials(channel: ChannelRow): Record<string, unknown> | null {
+  if (!channel.credentials_encrypted) return {};
+  try {
+    return decryptJson<Record<string, unknown>>(channel.credentials_encrypted);
+  } catch {
+    return null;
+  }
+}
+
+/** Waits between attempts, so a short outage does not swallow an alert. */
+const RETRY_DELAYS_MS = [3_000, 15_000];
+
 /** Deliver one payload to every enabled channel that meets its threshold. */
 export async function dispatchNotifications(
   payload: NotificationPayload,
+  retryDelaysMs: readonly number[] = RETRY_DELAYS_MS,
 ): Promise<Array<{ channelId: string; ok: boolean; error?: string }>> {
   const channels = await query<ChannelRow>(
     `select id, name, type, enabled, config, credentials_encrypted, min_severity,
             last_delivery_at, last_delivery_error
        from notification_channels where enabled = true`,
   );
+  const wanted = channels.filter(
+    (channel) =>
+      (SEVERITY_ORDER[payload.severity] ?? 0) >= (SEVERITY_ORDER[channel.min_severity] ?? 1),
+  );
 
-  const results: Array<{ channelId: string; ok: boolean; error?: string }> = [];
-  for (const channel of channels) {
-    if (
-      (SEVERITY_ORDER[payload.severity] ?? 0) <
-      (SEVERITY_ORDER[channel.min_severity] ?? 1)
-    ) {
-      continue;
-    }
-    const provider = getNotificationProvider(channel.type);
-    if (!provider) continue;
+  // In parallel: a slow channel must not delay the others.
+  return Promise.all(
+    wanted.map(async (channel) => {
+      const result = await deliver(channel, payload, retryDelaysMs).catch((err: unknown) => ({
+        ok: false,
+        error: requestError(err),
+      }));
+      await recordDelivery(channel.id, result).catch(() => undefined);
+      return { channelId: channel.id, ...result };
+    }),
+  );
+}
 
-    let credentials: Record<string, unknown> = {};
-    if (channel.credentials_encrypted) {
-      try {
-        credentials = decryptJson<Record<string, unknown>>(channel.credentials_encrypted);
-      } catch {
-        credentials = {};
-      }
-    }
+async function deliver(
+  channel: ChannelRow,
+  payload: NotificationPayload,
+  retryDelaysMs: readonly number[],
+): Promise<{ ok: boolean; error?: string }> {
+  const provider = getNotificationProvider(channel.type);
+  if (!provider) return { ok: false, error: `Unknown channel type: ${channel.type}` };
+  const credentials = readCredentials(channel);
+  if (!credentials) return { ok: false, error: UNREADABLE };
 
-    const result = await provider.send(channel.config ?? {}, credentials, payload);
-    results.push({ channelId: channel.id, ...result });
-    await query(
-      `update notification_channels
-          set last_delivery_at = now(), last_delivery_error = $2, updated_at = now()
-        where id = $1`,
-      [channel.id, result.ok ? null : (result.error ?? "Unknown error")],
-    );
+  let result = await provider.send(channel.config ?? {}, credentials, payload);
+  for (const delay of retryDelaysMs) {
+    if (result.ok) break;
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    result = await provider.send(channel.config ?? {}, credentials, payload);
   }
-  return results;
+  return result;
+}
+
+async function recordDelivery(id: string, result: { ok: boolean; error?: string }): Promise<void> {
+  await query(
+    `update notification_channels
+        set last_delivery_at = case when $2::text is null then now() else last_delivery_at end,
+            last_delivery_error = $2
+      where id = $1`,
+    [id, result.ok ? null : (result.error ?? "Unknown error")],
+  );
 }
 
 /** Send a test notification, used by the "Test" button in settings. */
@@ -418,14 +510,8 @@ export async function testChannel(channelId: string): Promise<{ ok: boolean; err
   const provider = getNotificationProvider(channel.type);
   if (!provider) return { ok: false, error: `Unknown channel type: ${channel.type}` };
 
-  let credentials: Record<string, unknown> = {};
-  if (channel.credentials_encrypted) {
-    try {
-      credentials = decryptJson<Record<string, unknown>>(channel.credentials_encrypted);
-    } catch {
-      return { ok: false, error: "Stored credentials could not be decrypted." };
-    }
-  }
+  const credentials = readCredentials(channel);
+  if (!credentials) return { ok: false, error: UNREADABLE };
 
   const result = await provider.send(channel.config ?? {}, credentials, {
     title: "Test notification",
@@ -437,12 +523,7 @@ export async function testChannel(channelId: string): Promise<{ ok: boolean; err
     timestamp: new Date(),
   });
 
-  await query(
-    `update notification_channels
-        set last_delivery_at = now(), last_delivery_error = $2, updated_at = now()
-      where id = $1`,
-    [channel.id, result.ok ? null : (result.error ?? "Unknown error")],
-  );
+  await recordDelivery(channel.id, result);
   return result;
 }
 
@@ -454,6 +535,9 @@ export async function createChannel(input: {
   minSeverity?: string;
   enabled?: boolean;
 }): Promise<ChannelRow> {
+  const provider = getNotificationProvider(input.type);
+  if (!provider) throw new ValidationError({ type: "Unknown notification provider." });
+  const config = validateChannel(provider, input);
   const rows = await query<ChannelRow>(
     `insert into notification_channels
        (name, type, config, credentials_encrypted, min_severity, enabled)
@@ -462,7 +546,7 @@ export async function createChannel(input: {
     [
       input.name,
       input.type,
-      JSON.stringify(input.config),
+      JSON.stringify(config),
       encryptJson(input.credentials),
       input.minSeverity ?? "warning",
       input.enabled ?? true,
@@ -488,29 +572,37 @@ export async function updateChannel(
   const current = existing[0];
   if (!current) throw new NotFoundError("Notification channel not found.");
 
-  let credentials = current.credentials_encrypted;
-  if (input.credentials && Object.keys(input.credentials).length > 0) {
-    // Merge so omitting an unchanged secret preserves the stored value.
-    let merged: Record<string, unknown> = {};
-    if (current.credentials_encrypted) {
-      try {
-        merged = decryptJson<Record<string, unknown>>(current.credentials_encrypted);
-      } catch {
-        merged = {};
-      }
-    }
-    credentials = encryptJson({ ...merged, ...input.credentials });
+  let config: Record<string, unknown> | null = null;
+  let credentials: string | null = null;
+  const provider = getNotificationProvider(current.type);
+  if (provider && (input.config || input.credentials)) {
+    const wanted = input.config ?? current.config;
+    const address = (from: Record<string, unknown>) =>
+      provider.addressFields.map((name) => {
+        const fallback = provider.configFields.find((f) => f.name === name)?.default;
+        return String(from[name] || (fallback ?? "")).trim();
+      });
+    const merged = mergeCredentials({
+      fields: provider.credentialFields,
+      stored: readCredentials(current) ?? {},
+      submitted: input.credentials,
+      redirected: address(current.config).join("\n") !== address(wanted).join("\n"),
+    });
+    if (!merged.ok) throw new ValidationError(merged.errors);
+    config = validateChannel(provider, { config: wanted, credentials: merged.credentials });
+    if (input.credentials) credentials = encryptJson(merged.credentials);
   }
 
   await query(
     `update notification_channels
-        set name = $2, config = $3, credentials_encrypted = $4,
+        set name = $2, config = coalesce($3, config),
+            credentials_encrypted = coalesce($4, credentials_encrypted),
             min_severity = $5, enabled = $6, updated_at = now()
       where id = $1`,
     [
       id,
       input.name ?? current.name,
-      JSON.stringify(input.config ?? current.config),
+      config && JSON.stringify(config),
       credentials,
       input.minSeverity ?? current.min_severity,
       input.enabled ?? current.enabled,
@@ -531,14 +623,7 @@ export async function listChannels(): Promise<
        from notification_channels order by name`,
   );
   return rows.map((row) => {
-    let creds: Record<string, unknown> = {};
-    if (row.credentials_encrypted) {
-      try {
-        creds = decryptJson<Record<string, unknown>>(row.credentials_encrypted);
-      } catch {
-        creds = {};
-      }
-    }
+    const creds = readCredentials(row) ?? {};
     const provider = getNotificationProvider(row.type);
     const credentialsSet: Record<string, boolean> = {};
     for (const field of provider?.credentialFields ?? []) {

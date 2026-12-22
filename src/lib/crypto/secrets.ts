@@ -23,8 +23,8 @@ const ALGORITHM = "aes-256-gcm";
 const IV_BYTES = 12;
 const VERSION = "v1";
 
-function key(): Buffer {
-  const raw = env.encryptionKey.trim();
+function toKey(value: string): Buffer {
+  const raw = value.trim();
   // Accept 64 hex chars (openssl rand -hex 32) or any passphrase, which we
   // hash to exactly 32 bytes.
   const buf = /^[0-9a-fA-F]{64}$/.test(raw)
@@ -35,7 +35,7 @@ function key(): Buffer {
 
 export function encryptSecret(plaintext: string): string {
   const iv = randomBytes(IV_BYTES);
-  const cipher = createCipheriv(ALGORITHM, key(), iv);
+  const cipher = createCipheriv(ALGORITHM, toKey(env.encryptionKey), iv);
   const ciphertext = Buffer.concat([
     cipher.update(plaintext, "utf8"),
     cipher.final(),
@@ -49,22 +49,47 @@ export function encryptSecret(plaintext: string): string {
   ].join(".");
 }
 
-export function decryptSecret(payload: string): string {
-  const parts = payload.split(".");
-  if (parts.length !== 4 || parts[0] !== VERSION) {
-    throw new Error("Unrecognized ciphertext format; cannot decrypt credential.");
+/** The value was encrypted with a key this process does not have, or is damaged. */
+export class DecryptionError extends Error {
+  constructor() {
+    super(
+      "Stored credentials could not be decrypted. Check APP_ENCRYPTION_KEY, or enter them again.",
+    );
+    this.name = "DecryptionError";
   }
-  const [, ivB64, tagB64, dataB64] = parts;
-  const decipher = createDecipheriv(
-    ALGORITHM,
-    key(),
-    Buffer.from(ivB64, "base64"),
-  );
-  decipher.setAuthTag(Buffer.from(tagB64, "base64"));
-  return Buffer.concat([
-    decipher.update(Buffer.from(dataB64, "base64")),
-    decipher.final(),
-  ]).toString("utf8");
+}
+
+function decryptWith(key: Buffer, payload: string): string {
+  const parts = payload.split(".");
+  if (parts.length !== 4 || parts[0] !== VERSION) throw new DecryptionError();
+  const [iv, tag, data] = parts.slice(1).map((part) => Buffer.from(part, "base64"));
+  try {
+    const decipher = createDecipheriv(ALGORITHM, key, iv, { authTagLength: 16 });
+    decipher.setAuthTag(tag);
+    return Buffer.concat([decipher.update(data), decipher.final()]).toString("utf8");
+  } catch {
+    throw new DecryptionError();
+  }
+}
+
+export function decryptSecret(payload: string): string {
+  try {
+    return decryptWith(toKey(env.encryptionKey), payload);
+  } catch (err) {
+    const previous = env.previousEncryptionKey;
+    if (!previous) throw err;
+    return decryptWith(toKey(previous), payload);
+  }
+}
+
+/** The same secret under the current key, or null when it already uses it. */
+export function reencryptSecret(payload: string): string | null {
+  try {
+    decryptWith(toKey(env.encryptionKey), payload);
+    return null;
+  } catch {
+    return encryptSecret(decryptSecret(payload));
+  }
 }
 
 /** Encrypt an arbitrary JSON-serializable credential object. */
