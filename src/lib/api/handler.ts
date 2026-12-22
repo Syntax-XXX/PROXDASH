@@ -59,6 +59,10 @@ export function toErrorResponse(err: unknown): NextResponse {
     }
     return jsonError("Validation failed.", 422, { fieldErrors });
   }
+  // PostgreSQL rejected the text form of a value, in practice a malformed uuid.
+  if (err instanceof Error && (err as { code?: unknown }).code === "22P02") {
+    return jsonError("Invalid identifier.", 400);
+  }
   const message = err instanceof Error ? err.message : "Unexpected error";
   // Log the detail server-side; return a generic message to the client.
   console.error("[api] unhandled error:", message);

@@ -1,5 +1,6 @@
 import "server-only";
 import { query } from "@/lib/db/pool";
+import { NotFoundError } from "@/lib/modules/integrations";
 
 /**
  * Dashboard layout service.
@@ -108,7 +109,7 @@ export async function updateDashboard(
     [id, userId],
   );
   const current = existing[0];
-  if (!current) throw new Error("Dashboard not found.");
+  if (!current) throw new NotFoundError("Dashboard not found.");
 
   if (input.isDefault) {
     await query(`update dashboards set is_default = false where user_id = $1`, [userId]);

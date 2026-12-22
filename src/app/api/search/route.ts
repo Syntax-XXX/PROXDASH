@@ -23,10 +23,10 @@ export const GET = withAuth({ permission: "dashboard:read" }, async (request) =>
   ]);
 
   const kindToHref: Record<string, string> = {
-    node: "/nodes",
-    vm: "/virtual-machines",
-    container: "/containers",
-    storage: "/storage",
+    node: "/infrastructure/nodes",
+    vm: "/infrastructure/virtual-machines",
+    container: "/infrastructure/containers",
+    storage: "/infrastructure/storage",
   };
 
   const results = [
@@ -35,7 +35,7 @@ export const GET = withAuth({ permission: "dashboard:read" }, async (request) =>
       kind: row.kind as "node" | "vm" | "container" | "storage",
       label: row.name,
       description: `${row.integration_name} · ${row.scope_id}`,
-      href: `${kindToHref[row.kind] ?? "/"}?scope=${encodeURIComponent(row.scope_id)}&instance=${row.integration_instance_id}`,
+      href: `${kindToHref[row.kind] ?? "/"}?q=${encodeURIComponent(row.name)}&instance=${row.integration_instance_id}`,
     })),
     ...instances
       .filter((i) => i.name.toLowerCase().includes(q.toLowerCase()))

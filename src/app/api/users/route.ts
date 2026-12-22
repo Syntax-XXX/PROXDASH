@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { parseJson, withAuth } from "@/lib/api/handler";
+import { jsonError, parseJson, withAuth } from "@/lib/api/handler";
 import { query } from "@/lib/db/pool";
 import { hashPassword, PASSWORD_MIN_LENGTH } from "@/lib/auth/password";
 import { recordAudit } from "@/lib/audit/log";
@@ -58,9 +58,12 @@ export const POST = withAuth({ permission: "user:write" }, async (request, ctx) 
   const input = await parseJson(request, createSchema);
   const rows = await query<{ id: string }>(
     `insert into users (email, name, password_hash, role)
-     values ($1, $2, $3, $4) returning id`,
+     values ($1, $2, $3, $4)
+     on conflict (lower(email)) do nothing
+     returning id`,
     [input.email, input.name, await hashPassword(input.password), input.role],
   );
+  if (!rows[0]) return jsonError("A user with this email already exists.", 409);
   await recordAudit({
     userId: ctx.user.id,
     actorEmail: ctx.user.email,
