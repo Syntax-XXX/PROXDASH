@@ -42,7 +42,7 @@ export default async function StatusPage() {
       listAlerts({ status: "firing", limit: 10 }),
       alertCounts(),
       eventCounts(new Date(now.getTime() - 24 * 3600 * 1000)),
-      readSnapshots({ limit: 500 }),
+      readSnapshots({ all: true }),
       Promise.resolve(pollerStatus()),
     ]);
 

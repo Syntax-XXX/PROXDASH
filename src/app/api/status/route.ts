@@ -24,7 +24,7 @@ export const GET = withAuth({ permission: "dashboard:read" }, async () => {
     enabledModuleIds(),
     alertCounts(),
     eventCounts(new Date(Date.now() - 24 * 3600 * 1000)),
-    readSnapshots({ limit: 500 }),
+    readSnapshots({ all: true }),
     Promise.resolve(pollerStatus()),
   ]);
 

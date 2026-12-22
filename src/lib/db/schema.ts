@@ -159,7 +159,8 @@ export const metricSamples = pgTable(
       "brin",
       sql`${t.recordedAt}`,
     ),
-    index("metric_samples_scope_idx").on(t.integrationInstanceId, t.scopeId),
+    // Charts across all connections name no instance, so the first index is no help.
+    index("metric_samples_metric_idx").on(t.metric, t.kind, t.recordedAt),
   ],
 );
 

@@ -55,13 +55,6 @@ const ruleSchema = z.object({
 
 export const POST = withAuth({ permission: "settings:write" }, async (request, ctx) => {
   const input = await parseJson(request, ruleSchema);
-  // A metric rule without a metric or threshold could never fire.
-  if (input.kind === "metric" && (!input.metric || input.threshold === null || input.threshold === undefined)) {
-    return NextResponse.json(
-      { error: "Metric rules require both a metric and a threshold.", fieldErrors: { metric: "Required for metric rules." } },
-      { status: 422 },
-    );
-  }
   const rule = await createRule(input);
   await recordAudit({
     userId: ctx.user.id,

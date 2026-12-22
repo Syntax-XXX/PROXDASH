@@ -1,5 +1,5 @@
 import "server-only";
-import { query } from "@/lib/db/pool";
+import { escapeLike, getPool, query } from "@/lib/db/pool";
 import type { NormalizedResource, ResourceKind } from "@/lib/modules/types";
 import { bucketSeconds, getTimeRange, type TimeRangeId } from "./ranges";
 
@@ -316,31 +316,22 @@ export async function upsertSnapshots(
 
 /**
  * Delete snapshots that were not refreshed in this cycle, which happens when a
- * node or guest disappears upstream.
+ * node or guest disappears upstream. Kinds the upstream did not answer for are
+ * left alone.
  */
 export async function pruneSnapshots(
   integrationInstanceId: string,
   keepScopeKeys: string[],
+  incompleteKinds: readonly ResourceKind[] = [],
 ): Promise<number> {
-  if (keepScopeKeys.length === 0) {
-    const rows = await query<{ count: string }>(
-      `with deleted as (
-         delete from resource_snapshots where integration_instance_id = $1 returning 1
-       ) select count(*)::text as count from deleted`,
-      [integrationInstanceId],
-    );
-    return Number.parseInt(rows[0]?.count ?? "0", 10);
-  }
-  const rows = await query<{ count: string }>(
-    `with deleted as (
-       delete from resource_snapshots
-        where integration_instance_id = $1
-          and (kind || ':' || scope_id) <> all($2::text[])
-        returning 1
-     ) select count(*)::text as count from deleted`,
-    [integrationInstanceId, keepScopeKeys],
+  const { rowCount } = await getPool().query(
+    `delete from resource_snapshots
+      where integration_instance_id = $1
+        and (kind || ':' || scope_id) <> all($2::text[])
+        and kind <> all($3::text[])`,
+    [integrationInstanceId, keepScopeKeys, incompleteKinds],
   );
-  return Number.parseInt(rows[0]?.count ?? "0", 10);
+  return rowCount ?? 0;
 }
 
 export interface SnapshotRow {
@@ -365,7 +356,9 @@ export async function readSnapshots(options: {
   integrationInstanceIds?: string[];
   scopeIds?: string[];
   search?: string;
+  /** At most 500 rows unless `all` is set. */
   limit?: number;
+  all?: boolean;
   offset?: number;
 } = {}): Promise<{ rows: SnapshotRow[]; total: number }> {
   const conditions: string[] = [];
@@ -388,12 +381,12 @@ export async function readSnapshots(options: {
     conditions.push(`s.scope_id = any($${params.length})`);
   }
   if (options.search) {
-    params.push(`%${options.search}%`);
+    params.push(`%${escapeLike(options.search)}%`);
     conditions.push(`(s.name ilike $${params.length} or s.scope_id ilike $${params.length})`);
   }
 
   const where = conditions.length ? `where ${conditions.join(" and ")}` : "";
-  const limit = Math.min(options.limit ?? 100, 500);
+  const limit = options.all ? "all" : Math.min(options.limit ?? 100, 500);
   const offset = options.offset ?? 0;
 
   const countRows = await query<{ total: string }>(
@@ -422,51 +415,62 @@ export async function readSnapshots(options: {
 /* Retention                                                                  */
 /* ------------------------------------------------------------------------- */
 
-/** Delete samples older than the retention window. Called on a slow timer. */
-export async function pruneOldSamples(retentionDays: number): Promise<number> {
-  const rows = await query<{ count: string }>(
-    `with deleted as (
-       delete from metric_samples
-        where recorded_at < now() - ($1::text || ' days')::interval
-        returning 1
-     ) select count(*)::text as count from deleted`,
-    [String(retentionDays)],
-  );
-  return Number.parseInt(rows[0]?.count ?? "0", 10);
+/** Rows per statement: small enough to keep locks and transactions short. */
+const PRUNE_BATCH = 20_000;
+/** Upper bound per run, so a huge backlog is spread over several runs. */
+const PRUNE_MAX_BATCHES = 500;
+
+const TIME_COLUMN = {
+  metric_samples: "recorded_at",
+  events: "occurred_at",
+  audit_log: "created_at",
+} as const;
+
+/** Delete rows past the retention time in batches. Returns how many were deleted. */
+export async function pruneOlderThan(
+  table: keyof typeof TIME_COLUMN,
+  retentionDays: number,
+): Promise<number> {
+  const column = TIME_COLUMN[table];
+  const cutoff = new Date(Date.now() - retentionDays * 86_400_000);
+  let total = 0;
+  for (let i = 0; i < PRUNE_MAX_BATCHES; i += 1) {
+    const { rowCount } = await getPool().query(
+      `delete from ${table}
+        where ctid = any(array(
+          select ctid from ${table} where ${column} < $1 limit ${PRUNE_BATCH}))`,
+      [cutoff],
+    );
+    total += rowCount ?? 0;
+    if ((rowCount ?? 0) < PRUNE_BATCH) break;
+  }
+  return total;
 }
 
-export async function pruneOldEvents(retentionDays: number): Promise<number> {
-  const rows = await query<{ count: string }>(
-    `with deleted as (
-       delete from events
-        where occurred_at < now() - ($1::text || ' days')::interval
-        returning 1
-     ) select count(*)::text as count from deleted`,
-    [String(retentionDays)],
+/** Resolved alerts, including those whose rule or target no longer exists. */
+export async function pruneResolvedAlerts(retentionDays: number): Promise<number> {
+  const { rowCount } = await getPool().query(
+    `delete from alerts where status = 'resolved' and resolved_at < $1`,
+    [new Date(Date.now() - retentionDays * 86_400_000)],
   );
-  return Number.parseInt(rows[0]?.count ?? "0", 10);
+  return rowCount ?? 0;
 }
 
-export async function pruneOldAuditEntries(retentionDays: number): Promise<number> {
-  const rows = await query<{ count: string }>(
-    `with deleted as (
-       delete from audit_log
-        where created_at < now() - ($1::text || ' days')::interval
-        returning 1
-     ) select count(*)::text as count from deleted`,
-    [String(retentionDays)],
-  );
-  return Number.parseInt(rows[0]?.count ?? "0", 10);
-}
-
-/** Approximate on-disk size of the metrics table, shown in Settings. */
+/**
+ * Size of the metrics table, shown in Settings. The row count is the planner's
+ * estimate: counting a table with tens of millions of rows takes seconds.
+ */
 export async function metricsTableSize(): Promise<{ bytes: number; rows: number }> {
-  const rows = await query<{ bytes: string; rows: string }>(
-    `select pg_total_relation_size('metric_samples')::text as bytes,
-            (select count(*)::text from metric_samples) as rows`,
+  const rows = await query<{ bytes: string; estimate: number }>(
+    `select pg_total_relation_size(oid)::text as bytes, reltuples as estimate
+       from pg_class where oid = 'metric_samples'::regclass`,
   );
-  return {
-    bytes: Number.parseInt(rows[0]?.bytes ?? "0", 10),
-    rows: Number.parseInt(rows[0]?.rows ?? "0", 10),
-  };
+  const bytes = Number.parseInt(rows[0]?.bytes ?? "0", 10);
+  const estimate = Number(rows[0]?.estimate ?? -1);
+  if (estimate >= 100_000) return { bytes, rows: estimate };
+  // Small, or never analyzed: count, but stop before it gets expensive.
+  const counted = await query<{ count: string }>(
+    `select count(*)::text as count from (select 1 from metric_samples limit 200000) t`,
+  );
+  return { bytes, rows: Number.parseInt(counted[0]?.count ?? "0", 10) };
 }

@@ -5,9 +5,8 @@ export default defineConfig({
   out: "./drizzle",
   dialect: "postgresql",
   dbCredentials: {
-    url:
-      process.env.DATABASE_URL ??
-      "postgres://infra:infra_dev_pw@127.0.0.1:5432/infra_dashboard",
+    // Only `migrate`, `push` and `studio` connect; `generate` works without it.
+    url: process.env.DATABASE_URL ?? "",
   },
   strict: true,
   verbose: true,

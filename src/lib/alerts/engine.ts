@@ -1,6 +1,7 @@
 import "server-only";
 import { query } from "@/lib/db/pool";
-import { NotFoundError } from "@/lib/modules/integrations";
+import { METRIC_NAMES } from "@/lib/metrics/catalog";
+import { NotFoundError, ValidationError } from "@/lib/modules/integrations";
 import type { ResourceKind } from "@/lib/modules/types";
 
 /**
@@ -126,6 +127,7 @@ export async function evaluateAlerts(): Promise<{
             s.kind, s.scope_id, s.name, s.parent_scope_id, s.status, s.metrics, s.attributes
        from resource_snapshots s
        join integration_instances i on i.id = s.integration_instance_id
+       join modules m on m.module_id = i.module_id and m.enabled = true
       where i.enabled = true`,
   );
   // Integrations are alertable too: their liveness is the recorded health.
@@ -353,7 +355,27 @@ export interface AlertRuleInput {
   scopeFilter?: Record<string, unknown>;
 }
 
+/** A metric rule without a known metric or a limit would silently never fire. */
+function assertUsable(rule: {
+  kind: string;
+  targetKind: string;
+  metric?: string | null;
+  threshold?: number | null;
+}): void {
+  if (rule.kind !== "metric") return;
+  const errors: Record<string, string> = {};
+  if (rule.targetKind === "integration") {
+    errors.targetKind = "Integrations have no metrics; use an availability rule.";
+  }
+  if (!rule.metric || !(METRIC_NAMES as readonly string[]).includes(rule.metric)) {
+    errors.metric = "Choose a metric.";
+  }
+  if (typeof rule.threshold !== "number") errors.threshold = "Enter a threshold.";
+  if (Object.keys(errors).length > 0) throw new ValidationError(errors);
+}
+
 export async function createRule(input: AlertRuleInput): Promise<AlertRuleRow> {
+  assertUsable(input);
   const rows = await query<AlertRuleRow>(
     `insert into alert_rules
        (name, enabled, integration_instance_id, kind, target_kind, metric, comparator,
@@ -387,6 +409,14 @@ export async function updateRule(
   );
   const current = existing[0];
   if (!current) throw new NotFoundError("Alert rule not found.");
+  // Switching a rule off must work even if it was stored incomplete.
+  const redefined = [input.kind, input.targetKind, input.metric, input.threshold];
+  if (redefined.some((value) => value !== undefined)) assertUsable({
+    kind: input.kind ?? current.kind,
+    targetKind: input.targetKind ?? current.target_kind,
+    metric: input.metric === undefined ? current.metric : input.metric,
+    threshold: input.threshold === undefined ? current.threshold : input.threshold,
+  });
 
   await query(
     `update alert_rules

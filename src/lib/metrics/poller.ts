@@ -10,9 +10,8 @@ import {
 import { recordEvents } from "@/lib/events/service";
 import {
   insertSamples,
-  pruneOldAuditEntries,
-  pruneOldEvents,
-  pruneOldSamples,
+  pruneOlderThan,
+  pruneResolvedAlerts,
   pruneSnapshots,
   upsertSnapshots,
   type MetricSampleInput,
@@ -32,8 +31,9 @@ import type { HealthReport } from "@/lib/modules/types";
  * evaluate alerts. A failing integration is isolated — it records a health
  * problem and the cycle continues with the others.
  *
- * Collection for different instances runs concurrently, but each cycle is
- * guarded so a slow integration cannot stack overlapping runs.
+ * Instances are collected concurrently. A cycle waits only CYCLE_WAIT_MS for
+ * them: a slow one finishes in the background, is not started a second time in
+ * the meantime, and does not delay the others or the alert evaluation.
  */
 
 export interface PollResult {
@@ -44,6 +44,8 @@ export interface PollResult {
   sampleCount: number;
   durationMs: number;
   error?: string;
+  /** Still collecting when the cycle went on without it. */
+  pending?: boolean;
 }
 
 export interface PollCycleResult {
@@ -58,8 +60,12 @@ export interface PollCycleResult {
 const HEALTH_CHECK_EVERY_N_CYCLES = 5;
 /** How often the scheduler looks for due instances; 5 s is the shortest interval. */
 const TICK_MS = 5_000;
-/** Retention cleanup runs on a slow timer rather than every cycle. */
-const MAINTENANCE_EVERY_N_CYCLES = 120;
+/** How long a cycle waits for slow instances before it goes on. */
+const CYCLE_WAIT_MS = 10_000;
+/** After this, a collection is stopped and counts as failed. */
+const COLLECT_TIMEOUT_MS = 60_000;
+/** Independent of the poll interval, which may be as long as a day. */
+const MAINTENANCE_INTERVAL_MS = 60 * 60_000;
 
 declare global {
   var __infraPollState:
@@ -71,6 +77,12 @@ declare global {
         /** When each instance was last asked for data, for its own interval. */
         lastStarted: Map<string, number>;
         lastCycleStarted: number;
+        /** Collections that have not finished yet, by instance. */
+        inFlight: Map<string, Promise<PollResult>>;
+        lastMaintenance: number;
+        maintenanceRunning: boolean;
+        /** Deliveries run one after another, so "resolved" never overtakes "firing". */
+        notifications: Promise<void>;
       }
     | undefined;
 }
@@ -84,6 +96,10 @@ function state() {
       lastError: null,
       lastStarted: new Map(),
       lastCycleStarted: 0,
+      inFlight: new Map(),
+      lastMaintenance: 0,
+      maintenanceRunning: false,
+      notifications: Promise.resolve(),
     };
   }
   return globalThis.__infraPollState;
@@ -104,6 +120,38 @@ export function pollerStatus(): {
     lastError: s.lastError,
     lastTick: getLastTick(),
   };
+}
+
+/** Start collecting an instance, or join the collection that is still running. */
+function startPoll(row: IntegrationInstanceRow): Promise<PollResult> {
+  const { inFlight } = state();
+  const running = inFlight.get(row.id);
+  if (running) return running;
+  const started = Date.now();
+  const poll = pollInstance(row)
+    // Reached only when even the failure could not be stored: no database.
+    .catch((err: unknown) => ({
+      instanceId: row.id,
+      instanceName: row.name,
+      ok: false,
+      resourceCount: 0,
+      sampleCount: 0,
+      durationMs: Date.now() - started,
+      error: err instanceof Error ? err.message : "Unknown collection error",
+    }))
+    .finally(() => inFlight.delete(row.id));
+  inFlight.set(row.id, poll);
+  return poll;
+}
+
+/** The module's result, or a rejection once the signal fires, even if it ignores it. */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () =>
+      reject(new Error(`Collection stopped after ${COLLECT_TIMEOUT_MS / 1000} seconds.`));
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
 }
 
 /** Collect a single instance and persist everything it reported. */
@@ -127,11 +175,11 @@ async function pollInstance(row: IntegrationInstanceRow): Promise<PollResult> {
   }
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 60_000);
+  const timeout = setTimeout(() => controller.abort(), COLLECT_TIMEOUT_MS);
 
   try {
     const ctx = await buildProviderContext(row, { signal: controller.signal });
-    const snapshot = await mod.collect(ctx);
+    const snapshot = await untilAborted(mod.collect(ctx), controller.signal);
     const now = new Date();
 
     // Normalized per-resource metrics -> time-series samples.
@@ -174,6 +222,7 @@ async function pollInstance(row: IntegrationInstanceRow): Promise<PollResult> {
     await pruneSnapshots(
       row.id,
       snapshot.resources.map((r) => `${r.kind}:${r.scopeId}`),
+      snapshot.incompleteKinds,
     );
     result.resourceCount = snapshot.resources.length;
 
@@ -182,9 +231,15 @@ async function pollInstance(row: IntegrationInstanceRow): Promise<PollResult> {
     }
 
     // A successful collection is itself a health signal.
+    const offline = snapshot.resources.filter((r) => r.kind === "node" && r.status === "offline");
+    const missing = snapshot.incompleteKinds ?? [];
     const health: HealthReport = {
-      status: "healthy",
-      message: `${snapshot.resources.length} resources collected.`,
+      status: offline.length > 0 || missing.length > 0 ? "degraded" : "healthy",
+      message: [
+        `${snapshot.resources.length} resources collected.`,
+        ...(offline.length > 0 ? [`Offline: ${offline.map((r) => r.name).join(", ")}.`] : []),
+        ...(missing.length > 0 ? [`Not readable: ${missing.join(", ")}.`] : []),
+      ].join(" "),
       latencyMs: Date.now() - started,
     };
     await recordHealth(row.id, health);
@@ -193,7 +248,8 @@ async function pollInstance(row: IntegrationInstanceRow): Promise<PollResult> {
   } catch (err) {
     const message = err instanceof Error ? err.message : "Unknown collection error";
     result.error = message;
-    await recordPollResult(row.id, message);
+    // Everything below may fail too when the database is the problem.
+    await recordPollResult(row.id, message).catch(() => undefined);
     // Surface the failure in the event feed and mark the integration unhealthy.
     await recordEvents(row.id, [
       {
@@ -278,10 +334,30 @@ export async function runPollCycle(
       if (instances.length === 0 && !cycleDue) return previous();
     }
     s.lastCycleStarted = started;
+    for (const id of s.lastStarted.keys()) {
+      if (!enabled.some((row) => row.id === id)) s.lastStarted.delete(id);
+    }
     for (const row of instances) s.lastStarted.set(row.id, started);
 
-    // Collect concurrently; each instance is independent.
-    const results = await Promise.all(instances.map((row) => pollInstance(row)));
+    let timer: NodeJS.Timeout | undefined;
+    const waited = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), CYCLE_WAIT_MS);
+    });
+    const results = await Promise.all(
+      instances.map(
+        async (row): Promise<PollResult> =>
+          (await Promise.race([startPoll(row), waited])) ?? {
+            instanceId: row.id,
+            instanceName: row.name,
+            ok: false,
+            pending: true,
+            resourceCount: 0,
+            sampleCount: 0,
+            durationMs: Date.now() - started,
+          },
+      ),
+    );
+    clearTimeout(timer);
 
     const healthyIds = results.filter((r) => r.ok).map((r) => r.instanceId);
 
@@ -295,7 +371,9 @@ export async function runPollCycle(
         alertsFired = alertResult.fired;
         alertsResolved = alertResult.resolved;
         // Not awaited: an unreachable channel must not delay the next collection.
-        void notifyTransitions(alertResult.transitions, startedAt);
+        s.notifications = s.notifications.then(() =>
+          notifyTransitions(alertResult.transitions, startedAt),
+        );
       } catch (err) {
         console.error(
           "[poller] alert evaluation failed:",
@@ -311,8 +389,8 @@ export async function runPollCycle(
       void runHealthChecks(enabled);
     }
 
-    // Retention and cleanup.
-    if (s.cycle % MAINTENANCE_EVERY_N_CYCLES === 1) {
+    if (started - s.lastMaintenance >= MAINTENANCE_INTERVAL_MS) {
+      s.lastMaintenance = started;
       void runMaintenance();
     }
 
@@ -382,17 +460,22 @@ export async function runHealthChecks(
 
 /** Retention cleanup and session pruning. */
 export async function runMaintenance(): Promise<void> {
+  const s = state();
+  // Catching up on a large backlog can take longer than the interval.
+  if (s.maintenanceRunning) return;
+  s.maintenanceRunning = true;
   try {
     const { retentionDays } = await getSettings();
-    const [samples, events, audits, sessions] = await Promise.all([
-      pruneOldSamples(retentionDays),
-      pruneOldEvents(retentionDays),
-      pruneOldAuditEntries(Math.max(retentionDays, 90)),
-      pruneExpiredSessions(),
-    ]);
-    if (samples + events + audits + sessions > 0) {
+    // One after another: cleanup may take its time, sign-ins and charts may not.
+    const sessions = await pruneExpiredSessions();
+    const events = await pruneOlderThan("events", retentionDays);
+    const alerts = await pruneResolvedAlerts(retentionDays);
+    const audits = await pruneOlderThan("audit_log", Math.max(retentionDays, 90));
+    const samples = await pruneOlderThan("metric_samples", retentionDays);
+    if (samples + events + alerts + audits + sessions > 0) {
       console.info(
-        `[maintenance] pruned ${samples} samples, ${events} events, ${audits} audit rows, ${sessions} sessions`,
+        `[maintenance] pruned ${samples} samples, ${events} events, ${alerts} resolved alerts, ` +
+          `${audits} audit rows, ${sessions} sessions`,
       );
     }
   } catch (err) {
@@ -400,6 +483,8 @@ export async function runMaintenance(): Promise<void> {
       "[maintenance] failed:",
       err instanceof Error ? err.message : err,
     );
+  } finally {
+    s.maintenanceRunning = false;
   }
 }
 

@@ -1,5 +1,5 @@
 import "server-only";
-import { query } from "@/lib/db/pool";
+import { escapeLike, query } from "@/lib/db/pool";
 import type { NormalizedEvent } from "@/lib/modules/types";
 
 /**
@@ -38,9 +38,10 @@ export async function recordEvents(
       const existing = await query<{ id: string }>(
         `select id from events
           where fingerprint = $1
+            and integration_instance_id is not distinct from $3
             and occurred_at > now() - ($2::text || ' minutes')::interval
           limit 1`,
-        [event.fingerprint, String(DEDUPE_WINDOW_MINUTES)],
+        [event.fingerprint, String(DEDUPE_WINDOW_MINUTES), integrationInstanceId],
       );
       if (existing.length > 0) continue;
     }
@@ -102,7 +103,7 @@ export async function readEvents(options: {
     conditions.push(`i.module_id = any($${params.length})`);
   }
   if (options.search) {
-    params.push(`%${options.search}%`);
+    params.push(`%${escapeLike(options.search)}%`);
     conditions.push(
       `(e.title ilike $${params.length} or coalesce(e.message, '') ilike $${params.length})`,
     );

@@ -32,6 +32,11 @@ export function getPool(): Pool {
   return globalThis.__infraPgPool;
 }
 
+/** Search text is meant literally, so `_` and `%` lose their meaning. */
+export function escapeLike(text: string): string {
+  return text.replace(/[\\%_]/g, "\\$&");
+}
+
 export async function query<T>(
   text: string,
   params: unknown[] = [],
