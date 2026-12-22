@@ -74,9 +74,8 @@ cp .env.example .env
 Fill in `.env`:
 
 ```bash
-# Generate the two secrets.
+# Generate the encryption key.
 openssl rand -hex 32   # APP_ENCRYPTION_KEY
-openssl rand -hex 32   # SESSION_SECRET
 ```
 
 `DATABASE_URL` must point at a database the app can create tables in. Apply the
@@ -103,13 +102,11 @@ password after the first sign-in.
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL connection string |
 | `APP_ENCRYPTION_KEY` | 32-byte hex key; encrypts integration credentials at rest (AES-256-GCM) |
-| `SESSION_SECRET` | Signs session cookies |
-| `APP_URL` | Public origin, used for absolute URLs and cookie hardening |
+| `APP_URL` | Public origin, accepted by the cross-origin check on mutating requests |
 | `BOOTSTRAP_ADMIN_EMAIL` / `BOOTSTRAP_ADMIN_PASSWORD` | First-run admin account |
-| `METRICS_POLL_INTERVAL_SECONDS` | Default polling cadence (default 30) |
-| `METRICS_RETENTION_DAYS` | How long history is kept (default 30) |
+| `METRICS_POLL_INTERVAL_SECONDS` | Default polling cadence (default 30); the settings page overrides it |
+| `METRICS_RETENTION_DAYS` | How long history is kept (default 30); the settings page overrides it |
 | `ENABLE_EMBEDDED_POLLER` | `1` runs the poller inside the web process (single-instance deployments) |
-| `ALLOW_INSECURE_TLS` | `1` disables outbound TLS verification for self-signed homelab endpoints |
 
 Rotating `APP_ENCRYPTION_KEY` makes already-stored credentials undecryptable;
 re-enter them afterwards.
@@ -130,8 +127,9 @@ Use **Test connection** before saving. The secret is encrypted with
 `APP_ENCRYPTION_KEY` and is never sent to the browser — the API only ever
 returns boolean `credentialsSet` flags.
 
-For self-signed certificates in a homelab, either import the CA or enable
-`ALLOW_INSECURE_TLS=1`. TLS verification is on by default.
+For self-signed certificates in a homelab, either import the CA (for example
+through `NODE_EXTRA_CA_CERTS`) or turn off TLS verification for that one
+connection in its form. TLS verification is on by default.
 
 ## Security
 
@@ -139,7 +137,9 @@ For self-signed certificates in a homelab, either import the CA or enable
   only for the duration of an upstream request.
 - All upstream requests are made server-side. The browser never receives a
   credential, and there is no browser-to-Proxmox path.
-- Sessions use signed, `httpOnly` cookies. Passwords are stored as scrypt
+- Sessions use random opaque tokens in `httpOnly` cookies; only a hash is stored.
+  In production the cookie is `Secure`, so serve the dashboard over HTTPS.
+  Passwords are stored as scrypt
   hashes.
 - Role-based access control with `admin`, `operator`, and `viewer` roles.
 - Every mutating action is written to the audit log.
@@ -166,6 +166,9 @@ schema, then runs one real collection cycle:
 npm run mock:proxmox     # persistent mock on https://127.0.0.1:8006
 npm run test:e2e         # self-contained harness (uses port 8006, or set MOCK_PROXMOX_PORT)
 ```
+
+Both create a throwaway TLS certificate with the `openssl` command line tool. Set
+`MOCK_PROXMOX_CERT_DIR` to use your own `key.pem` and `cert.pem` instead.
 
 The harness asserts, among other things, that a node reports no fabricated
 temperature and that an unreachable host is reported as unreachable rather than

@@ -29,9 +29,6 @@ export const env = {
   get encryptionKey() {
     return required("APP_ENCRYPTION_KEY");
   },
-  get sessionSecret() {
-    return required("SESSION_SECRET");
-  },
   get appUrl() {
     return process.env.APP_URL ?? "http://localhost:3000";
   },
@@ -56,9 +53,5 @@ export const env = {
     get embeddedPollerEnabled() {
       return process.env.ENABLE_EMBEDDED_POLLER === "1";
     },
-  },
-  /** Global opt-in for skipping TLS verification on outbound integration calls. */
-  get allowInsecureTls() {
-    return process.env.ALLOW_INSECURE_TLS === "1";
   },
 } as const;

@@ -4,8 +4,8 @@
  * Runs once per server process. Used to start the embedded metrics poller so a
  * single-instance deployment needs no separate worker process.
  *
- * Set `ENABLE_EMBEDDED_POLLER=0` and run the standalone poller
- * (`npm run poller`) when deploying multiple instances.
+ * When deploying multiple instances, set `ENABLE_EMBEDDED_POLLER=1` on exactly
+ * one of them; there is no standalone poller.
  */
 export async function register(): Promise<void> {
   // Only the Node.js runtime has the database driver and timers we need.
