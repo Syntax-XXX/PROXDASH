@@ -1,5 +1,6 @@
 import "server-only";
 import { query } from "@/lib/db/pool";
+import { NotFoundError } from "@/lib/modules/integrations";
 import type { ResourceKind } from "@/lib/modules/types";
 
 /**
@@ -10,7 +11,8 @@ import type { ResourceKind } from "@/lib/modules/types";
  * table. Adding a new integration therefore makes its resources alertable
  * without any change here.
  *
- * Rules support a `for` duration, so a brief spike does not page anyone. An
+ * Rules support a `for` duration, so a brief spike does not page anyone: until
+ * it has elapsed the row is `pending`, which no reader reports as an alert. An
  * alert that stops being true is resolved rather than deleted, preserving
  * history.
  */
@@ -80,6 +82,19 @@ function comparatorSymbol(comparator: string): string {
   return { gt: ">", gte: "≥", lt: "<", lte: "≤", eq: "=", neq: "≠" }[comparator] ?? "?";
 }
 
+/** An alert that started firing or was resolved during one evaluation. */
+export interface AlertTransition {
+  status: AlertStatus;
+  severity: string;
+  title: string;
+  message: string;
+  targetKind: string;
+  scopeId: string | null;
+  value: number | null;
+  threshold: number | null;
+  integrationName: string | null;
+}
+
 interface SnapshotCandidate {
   integration_instance_id: string;
   integration_name: string;
@@ -98,6 +113,7 @@ export async function evaluateAlerts(): Promise<{
   evaluated: number;
   fired: number;
   resolved: number;
+  transitions: AlertTransition[];
 }> {
   const rules = await query<AlertRuleRow>(
     `select id, name, enabled, integration_instance_id, kind, target_kind, metric,
@@ -112,14 +128,26 @@ export async function evaluateAlerts(): Promise<{
        join integration_instances i on i.id = s.integration_instance_id
       where i.enabled = true`,
   );
+  // Integrations are alertable too: their liveness is the recorded health.
+  const integrations = await query<SnapshotCandidate>(
+    `select i.id as integration_instance_id, i.name as integration_name, i.module_id,
+            'integration' as kind, i.id::text as scope_id, i.name,
+            null as parent_scope_id,
+            case when i.health_status in ('unreachable', 'misconfigured')
+                 then 'offline' else 'online' end as status,
+            '{}'::jsonb as metrics, '{}'::jsonb as attributes
+       from integration_instances i
+       join modules m on m.module_id = i.module_id and m.enabled = true
+      where i.enabled = true`,
+  );
+  const candidates = [...snapshots, ...integrations];
 
   const now = new Date();
-  let fired = 0;
-  let resolved = 0;
+  const transitions: AlertTransition[] = [];
   const activeKeys = new Set<string>();
 
   for (const rule of rules) {
-    const targets = snapshots.filter((s) => s.kind === rule.target_kind);
+    const targets = candidates.filter((s) => s.kind === rule.target_kind);
     for (const target of targets) {
       if (
         rule.integration_instance_id &&
@@ -172,11 +200,13 @@ export async function evaluateAlerts(): Promise<{
 
         // A `for` duration suppresses the alert until the condition has held
         // long enough.
-        const conditionSince = current?.condition_since
-          ? new Date(current.condition_since)
-          : now;
+        const conditionSince =
+          current && current.status !== "resolved" && current.condition_since
+            ? new Date(current.condition_since)
+            : now;
         const heldSeconds = (now.getTime() - conditionSince.getTime()) / 1000;
-        const readyToFire = heldSeconds >= (rule.for_seconds ?? 0);
+        const alreadyFiring = current?.status === "firing";
+        const firing = alreadyFiring || heldSeconds >= (rule.for_seconds ?? 0);
 
         const title =
           rule.kind === "status"
@@ -192,12 +222,13 @@ export async function evaluateAlerts(): Promise<{
             `insert into alerts
                (rule_id, integration_instance_id, dedupe_key, status, severity, title, message,
                 target_kind, scope_id, value, threshold, condition_since, started_at, last_seen_at)
-             values ($1, $2, $3, 'firing', $4, $5, $6, $7, $8, $9, $10, $11, now(), now())`,
+             values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now(), now())`,
             [
               rule.id,
               target.integration_instance_id,
               dedupeKey,
-              readyToFire ? rule.severity : "info",
+              firing ? "firing" : "pending",
+              rule.severity,
               title,
               message,
               rule.target_kind,
@@ -207,37 +238,66 @@ export async function evaluateAlerts(): Promise<{
               conditionSince,
             ],
           );
-          if (readyToFire) fired += 1;
-        } else {
-          const wasResolved = current.status === "resolved";
+        } else if (firing) {
           await query(
             `update alerts
                 set status = 'firing', severity = $2, title = $3, message = $4,
                     value = $5, threshold = $6, condition_since = $7,
+                    started_at = case when status = 'firing' then started_at else now() end,
                     last_seen_at = now(), resolved_at = null
               where dedupe_key = $1`,
-            [
-              dedupeKey,
-              readyToFire ? rule.severity : current.severity,
-              title,
-              message,
-              value,
-              rule.threshold,
-              conditionSince,
-            ],
+            [dedupeKey, rule.severity, title, message, value, rule.threshold, conditionSince],
           );
-          if (wasResolved && readyToFire) fired += 1;
+        } else {
+          // Leave the rest of the row alone: it still describes the last resolved alert.
+          await query(
+            `update alerts set status = 'pending', condition_since = $2 where dedupe_key = $1`,
+            [dedupeKey, conditionSince],
+          );
+        }
+
+        if (firing && !alreadyFiring) {
+          transitions.push({
+            status: "firing",
+            severity: rule.severity,
+            title,
+            message,
+            targetKind: rule.target_kind,
+            scopeId: target.scope_id,
+            value,
+            threshold: rule.threshold,
+            integrationName: target.integration_name,
+          });
         }
       }
     }
   }
 
+  // A pending condition that cleared never became an alert. Restore the resolved
+  // alert it was tracked on, or drop the row when there was none.
+  const pending = await query<{ id: string; dedupe_key: string; resolved_at: Date | null }>(
+    `select id, dedupe_key, resolved_at from alerts where status = 'pending'`,
+  );
+  for (const alert of pending) {
+    if (activeKeys.has(alert.dedupe_key)) continue;
+    await query(
+      alert.resolved_at
+        ? `update alerts set status = 'resolved' where id = $1`
+        : `delete from alerts where id = $1`,
+      [alert.id],
+    );
+  }
+
   // Resolve firing alerts whose condition no longer holds.
-  const firing = await query<{ id: string; dedupe_key: string; title: string }>(
-    `select id, dedupe_key, title from alerts where status = 'firing'`,
+  const firing = await query<AlertRow>(
+    `select a.*, i.name as integration_name
+       from alerts a
+       left join integration_instances i on i.id = a.integration_instance_id
+      where a.status = 'firing'`,
   );
   for (const alert of firing) {
     if (!activeKeys.has(alert.dedupe_key)) {
+      const message = "The condition that triggered this alert is no longer true.";
       await query(
         `update alerts
             set status = 'resolved', resolved_at = now(), last_seen_at = now()
@@ -247,17 +307,28 @@ export async function evaluateAlerts(): Promise<{
       await query(
         `insert into events (severity, category, title, message, metadata)
          values ('info', 'alert', $1, $2, $3)`,
-        [
-          `Resolved: ${alert.title}`,
-          "The condition that triggered this alert is no longer true.",
-          JSON.stringify({ alertId: alert.id }),
-        ],
+        [`Resolved: ${alert.title}`, message, JSON.stringify({ alertId: alert.id })],
       );
-      resolved += 1;
+      transitions.push({
+        status: "resolved",
+        severity: alert.severity,
+        title: alert.title,
+        message,
+        targetKind: alert.target_kind,
+        scopeId: alert.scope_id,
+        value: alert.value,
+        threshold: alert.threshold,
+        integrationName: alert.integration_name,
+      });
     }
   }
 
-  return { evaluated: rules.length, fired, resolved };
+  return {
+    evaluated: rules.length,
+    fired: transitions.filter((t) => t.status === "firing").length,
+    resolved: transitions.filter((t) => t.status === "resolved").length,
+    transitions,
+  };
 }
 
 export async function listRules(): Promise<AlertRuleRow[]> {
@@ -315,7 +386,7 @@ export async function updateRule(
     [id],
   );
   const current = existing[0];
-  if (!current) throw new Error("Alert rule not found.");
+  if (!current) throw new NotFoundError("Alert rule not found.");
 
   await query(
     `update alert_rules
@@ -351,7 +422,7 @@ export async function listAlerts(options: {
   severities?: string[];
   limit?: number;
 } = {}): Promise<AlertRow[]> {
-  const conditions: string[] = [];
+  const conditions: string[] = ["a.status <> 'pending'"];
   const params: unknown[] = [];
   if (options.status) {
     params.push(options.status);
@@ -361,7 +432,7 @@ export async function listAlerts(options: {
     params.push(options.severities);
     conditions.push(`a.severity = any($${params.length})`);
   }
-  const where = conditions.length ? `where ${conditions.join(" and ")}` : "";
+  const where = `where ${conditions.join(" and ")}`;
   return query<AlertRow>(
     `select a.id, a.rule_id, r.name as rule_name, a.integration_instance_id,
             i.name as integration_name, a.dedupe_key, a.status, a.severity, a.title,

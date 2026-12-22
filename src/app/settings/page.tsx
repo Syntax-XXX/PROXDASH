@@ -7,7 +7,6 @@ import { metricsTableSize } from "@/lib/metrics/store";
 import { pollerStatus } from "@/lib/metrics/poller";
 import { listAuditLog } from "@/lib/audit/log";
 import { query } from "@/lib/db/pool";
-import { env } from "@/lib/env";
 import { roleHasPermission } from "@/lib/auth/password";
 
 export const metadata: Metadata = { title: "Settings" };
@@ -62,7 +61,7 @@ export default async function SettingsPage() {
             lastTickAt: poller.lastTick?.at ?? null,
             lastDurationMs: poller.lastResult?.durationMs ?? null,
             lastError: poller.lastError,
-            intervalSeconds: env.metrics.pollIntervalSeconds,
+            intervalSeconds: settings.defaultPollIntervalSeconds,
           },
         }}
         channels={channels.map((c) => ({

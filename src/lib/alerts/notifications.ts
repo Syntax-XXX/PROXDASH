@@ -1,6 +1,8 @@
 import "server-only";
 import { decryptJson, encryptJson } from "@/lib/crypto/secrets";
 import { query } from "@/lib/db/pool";
+import { NotFoundError } from "@/lib/modules/integrations";
+import { encodeHeader } from "./smtp";
 
 /**
  * Notification delivery.
@@ -179,7 +181,8 @@ const ntfyProvider: NotificationProvider = {
     const topic = String(config.topic ?? "");
     if (!topic) return { ok: false, error: "Topic is not configured." };
     const headers: Record<string, string> = {
-      Title: payload.title.slice(0, 200),
+      // Header values must be ASCII; ntfy decodes RFC 2047 words.
+      Title: encodeHeader(payload.title.slice(0, 200)),
       Priority: payload.severity === "critical" ? "5" : payload.severity === "error" ? "4" : "3",
       Tags: payload.status === "resolved" ? "white_check_mark" : "rotating_light",
     };
@@ -373,9 +376,8 @@ export async function dispatchNotifications(
   const results: Array<{ channelId: string; ok: boolean; error?: string }> = [];
   for (const channel of channels) {
     if (
-      payload.status === "firing" &&
       (SEVERITY_ORDER[payload.severity] ?? 0) <
-        (SEVERITY_ORDER[channel.min_severity] ?? 1)
+      (SEVERITY_ORDER[channel.min_severity] ?? 1)
     ) {
       continue;
     }
@@ -484,7 +486,7 @@ export async function updateChannel(
     [id],
   );
   const current = existing[0];
-  if (!current) throw new Error("Notification channel not found.");
+  if (!current) throw new NotFoundError("Notification channel not found.");
 
   let credentials = current.credentials_encrypted;
   if (input.credentials && Object.keys(input.credentials).length > 0) {

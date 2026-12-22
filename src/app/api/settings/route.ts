@@ -5,7 +5,6 @@ import { getSettings, updateSettings } from "@/lib/settings/service";
 import { metricsTableSize } from "@/lib/metrics/store";
 import { pollerStatus, runPollCycle } from "@/lib/metrics/poller";
 import { recordAudit } from "@/lib/audit/log";
-import { env } from "@/lib/env";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,7 +21,7 @@ export const GET = withAuth({ permission: "settings:read" }, async () => {
       lastTickAt: poller.lastTick?.at ?? null,
       lastDurationMs: poller.lastResult?.durationMs ?? null,
       lastError: poller.lastError,
-      intervalSeconds: env.metrics.pollIntervalSeconds,
+      intervalSeconds: settings.defaultPollIntervalSeconds,
       embedded: true,
     },
   });

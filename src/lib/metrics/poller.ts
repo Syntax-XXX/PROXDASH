@@ -1,5 +1,4 @@
 import "server-only";
-import { env } from "@/lib/env";
 import { getModule } from "@/lib/modules/registry";
 import {
   buildProviderContext,
@@ -18,8 +17,9 @@ import {
   upsertSnapshots,
   type MetricSampleInput,
 } from "@/lib/metrics/store";
-import { evaluateAlerts } from "@/lib/alerts/engine";
+import { evaluateAlerts, type AlertTransition } from "@/lib/alerts/engine";
 import { dispatchNotifications } from "@/lib/alerts/notifications";
+import { getSettings } from "@/lib/settings/service";
 import { pruneExpiredSessions } from "@/lib/auth/session";
 import { publish, setLastTick, getLastTick } from "@/lib/metrics/live";
 import type { HealthReport } from "@/lib/modules/types";
@@ -56,6 +56,8 @@ export interface PollCycleResult {
 
 /** Per-instance health check cadence: every fifth cycle by default. */
 const HEALTH_CHECK_EVERY_N_CYCLES = 5;
+/** How often the scheduler looks for due instances; 5 s is the shortest interval. */
+const TICK_MS = 5_000;
 /** Retention cleanup runs on a slow timer rather than every cycle. */
 const MAINTENANCE_EVERY_N_CYCLES = 120;
 
@@ -66,6 +68,9 @@ declare global {
         cycle: number;
         lastResult: PollCycleResult | null;
         lastError: string | null;
+        /** When each instance was last asked for data, for its own interval. */
+        lastStarted: Map<string, number>;
+        lastCycleStarted: number;
       }
     | undefined;
 }
@@ -77,6 +82,8 @@ function state() {
       cycle: 0,
       lastResult: null,
       lastError: null,
+      lastStarted: new Map(),
+      lastCycleStarted: 0,
     };
   }
   return globalThis.__infraPollState;
@@ -209,26 +216,70 @@ async function pollInstance(row: IntegrationInstanceRow): Promise<PollResult> {
   return result;
 }
 
-/** Run one full polling cycle across every enabled instance. */
-export async function runPollCycle(): Promise<PollCycleResult> {
-  const s = state();
-  if (s.running) {
-    return (
-      s.lastResult ?? {
-        startedAt: new Date().toISOString(),
-        durationMs: 0,
-        results: [],
-        alertsFired: 0,
-        alertsResolved: 0,
-      }
-    );
+/** Deliver alert changes in order. A failing channel must not stop the others. */
+async function notifyTransitions(transitions: AlertTransition[], timestamp: Date): Promise<void> {
+  for (const transition of transitions) {
+    try {
+      await dispatchNotifications({ ...transition, timestamp });
+    } catch (err) {
+      console.error(
+        "[poller] notification dispatch failed:",
+        err instanceof Error ? err.message : err,
+      );
+    }
   }
+}
+
+/** The instances whose own interval, or the global default, has elapsed. */
+export function dueInstances<T extends { id: string; poll_interval_seconds: number | null }>(
+  instances: T[],
+  lastStarted: ReadonlyMap<string, number>,
+  defaultIntervalSeconds: number,
+  now: number,
+): T[] {
+  return instances.filter((row) => {
+    const last = lastStarted.get(row.id);
+    const interval = (row.poll_interval_seconds ?? defaultIntervalSeconds) * 1000;
+    // Timers drift by a few milliseconds; do not lose a whole tick to that.
+    return last === undefined || now - last >= interval - TICK_MS / 2;
+  });
+}
+
+/**
+ * Run one polling cycle. By default it covers every enabled instance; the
+ * scheduler passes `onlyDue` so each instance keeps its own interval.
+ */
+export async function runPollCycle(
+  options: { onlyDue?: boolean } = {},
+): Promise<PollCycleResult> {
+  const s = state();
+  const previous = () =>
+    s.lastResult ?? {
+      startedAt: new Date().toISOString(),
+      durationMs: 0,
+      results: [],
+      alertsFired: 0,
+      alertsResolved: 0,
+    };
+  if (s.running) return previous();
   s.running = true;
   const startedAt = new Date();
   const started = Date.now();
 
   try {
-    const instances = await listEnabledInstances();
+    const settings = await getSettings();
+    const enabled = await listEnabledInstances();
+    let instances = enabled;
+    if (options.onlyDue) {
+      const defaultSeconds = settings.defaultPollIntervalSeconds;
+      instances = dueInstances(enabled, s.lastStarted, defaultSeconds, started);
+      // Alerts and maintenance still need a cycle when no integration is due.
+      const cycleDue = started - s.lastCycleStarted >= defaultSeconds * 1000 - TICK_MS / 2;
+      if (instances.length === 0 && !cycleDue) return previous();
+    }
+    s.lastCycleStarted = started;
+    for (const row of instances) s.lastStarted.set(row.id, started);
+
     // Collect concurrently; each instance is independent.
     const results = await Promise.all(instances.map((row) => pollInstance(row)));
 
@@ -238,40 +289,16 @@ export async function runPollCycle(): Promise<PollCycleResult> {
     // a half-updated view.
     let alertsFired = 0;
     let alertsResolved = 0;
-    try {
-      const alertResult = await evaluateAlerts();
-      alertsFired = alertResult.fired;
-      alertsResolved = alertResult.resolved;
-    } catch (err) {
-      console.error(
-        "[poller] alert evaluation failed:",
-        err instanceof Error ? err.message : err,
-      );
-    }
-
-    // Notify on newly firing alerts.
-    if (alertsFired > 0) {
+    if (settings.alertEvaluationEnabled) {
       try {
-        const { listAlerts } = await import("@/lib/alerts/engine");
-        const recent = await listAlerts({ status: "firing", limit: 20 });
-        for (const alert of recent) {
-          if (new Date(alert.last_seen_at).getTime() < started) continue;
-          await dispatchNotifications({
-            title: alert.title,
-            message: alert.message ?? "",
-            severity: alert.severity,
-            status: "firing",
-            targetKind: alert.target_kind,
-            scopeId: alert.scope_id,
-            value: alert.value,
-            threshold: alert.threshold,
-            integrationName: alert.integration_name,
-            timestamp: new Date(alert.last_seen_at),
-          });
-        }
+        const alertResult = await evaluateAlerts();
+        alertsFired = alertResult.fired;
+        alertsResolved = alertResult.resolved;
+        // Not awaited: an unreachable channel must not delay the next collection.
+        void notifyTransitions(alertResult.transitions, startedAt);
       } catch (err) {
         console.error(
-          "[poller] notification dispatch failed:",
+          "[poller] alert evaluation failed:",
           err instanceof Error ? err.message : err,
         );
       }
@@ -281,7 +308,7 @@ export async function runPollCycle(): Promise<PollCycleResult> {
 
     // Periodic health checks on a slower cadence than collection.
     if (s.cycle % HEALTH_CHECK_EVERY_N_CYCLES === 0) {
-      void runHealthChecks(instances);
+      void runHealthChecks(enabled);
     }
 
     // Retention and cleanup.
@@ -356,10 +383,11 @@ export async function runHealthChecks(
 /** Retention cleanup and session pruning. */
 export async function runMaintenance(): Promise<void> {
   try {
+    const { retentionDays } = await getSettings();
     const [samples, events, audits, sessions] = await Promise.all([
-      pruneOldSamples(env.metrics.retentionDays),
-      pruneOldEvents(env.metrics.retentionDays),
-      pruneOldAuditEntries(Math.max(env.metrics.retentionDays, 90)),
+      pruneOldSamples(retentionDays),
+      pruneOldEvents(retentionDays),
+      pruneOldAuditEntries(Math.max(retentionDays, 90)),
       pruneExpiredSessions(),
     ]);
     if (samples + events + audits + sessions > 0) {
@@ -387,20 +415,19 @@ declare global {
  * Start the embedded poller.
  *
  * Runs inside the Next.js server process for single-instance deployments. The
- * interval is the global default; per-instance overrides are honoured by
- * skipping an instance that was polled too recently.
+ * default interval comes from the settings page; per-instance overrides are
+ * honoured by skipping an instance that was polled too recently.
  */
 export function startEmbeddedPoller(): void {
   if (globalThis.__infraPollerTimer) return;
-  const intervalMs = Math.max(5, env.metrics.pollIntervalSeconds) * 1000;
-  console.info(`[poller] starting embedded poller every ${intervalMs / 1000}s`);
+  console.info("[poller] starting embedded poller");
 
   const tick = () => {
-    void runPollCycle().catch(() => undefined);
+    void runPollCycle({ onlyDue: true }).catch(() => undefined);
   };
   // Delay the first cycle so the server finishes booting first.
   setTimeout(tick, 3_000);
-  globalThis.__infraPollerTimer = setInterval(tick, intervalMs);
+  globalThis.__infraPollerTimer = setInterval(tick, TICK_MS);
 }
 
 export function stopEmbeddedPoller(): void {

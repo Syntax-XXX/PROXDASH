@@ -22,6 +22,9 @@ export interface SendMailOptions {
   password?: string;
 }
 
+/** Applies to connecting and to every silent gap in the conversation. */
+const TIMEOUT_MS = 15_000;
+
 interface SmtpResponse {
   code: number;
   text: string;
@@ -38,7 +41,7 @@ class SmtpError extends Error {
 }
 
 /** Encode a header value to pure ASCII so it can never inject new headers. */
-function encodeHeader(value: string): string {
+export function encodeHeader(value: string): string {
   const clean = value.replace(/[\r\n]+/g, " ").trim();
   if (/^[\x20-\x7E]*$/.test(clean)) return clean;
   return `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
@@ -50,7 +53,20 @@ function dotStuff(body: string): string {
   return normalized.replace(/^\./gm, "..");
 }
 
+/** An address with a line break or bracket could smuggle in further SMTP commands. */
+function assertAddress(address: string): void {
+  if (/[\r\n<>]/.test(address)) {
+    throw new SmtpError(`Invalid email address: ${address.replace(/[\r\n]+/g, " ")}`);
+  }
+}
+
+/** SNI must carry a DNS name; IP literals are not allowed there. */
+function serverName(host: string): string | undefined {
+  return net.isIP(host) ? undefined : host;
+}
+
 export async function sendMail(options: SendMailOptions): Promise<void> {
+  [options.from, ...options.recipients].forEach(assertAddress);
   const socket = await connect(options);
   try {
     const client = new SmtpClient(socket);
@@ -66,7 +82,7 @@ export async function sendMail(options: SendMailOptions): Promise<void> {
       }
       const started = await client.command("STARTTLS");
       if (started.code !== 220) throw new SmtpError(`STARTTLS refused: ${started.text}`, started.code);
-      await client.upgrade();
+      await client.upgrade(options.host);
       capabilities = await client.command("EHLO infra-dashboard");
     }
 
@@ -121,14 +137,19 @@ export async function sendMail(options: SendMailOptions): Promise<void> {
 
 function connect(options: SendMailOptions): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
-    const timeoutMs = 15_000;
     const onError = (err: Error) => {
       reject(new SmtpError(`Could not connect to ${options.host}:${options.port} — ${err.message}`));
     };
 
     if (options.security === "tls") {
       const socket = tls.connect(
-        { host: options.host, port: options.port, rejectUnauthorized: true, timeout: timeoutMs },
+        {
+          host: options.host,
+          port: options.port,
+          servername: serverName(options.host),
+          rejectUnauthorized: true,
+          timeout: TIMEOUT_MS,
+        },
         () => resolve(socket),
       );
       socket.once("error", onError);
@@ -137,7 +158,7 @@ function connect(options: SendMailOptions): Promise<net.Socket> {
     }
 
     const socket = net.connect(
-      { host: options.host, port: options.port, timeout: timeoutMs },
+      { host: options.host, port: options.port, timeout: TIMEOUT_MS },
       () => resolve(socket),
     );
     socket.once("error", onError);
@@ -151,7 +172,10 @@ function connect(options: SendMailOptions): Promise<net.Socket> {
  */
 class SmtpClient {
   private buffer = "";
-  private pending: Array<(line: string) => void> = [];
+  /** Lines received before anything asked for them; one chunk often holds several. */
+  private lines: string[] = [];
+  private waiter: { resolve: (line: string) => void; reject: (err: Error) => void } | null = null;
+  private failure: Error | null = null;
   private socket: net.Socket | tls.TLSSocket;
 
   constructor(socket: net.Socket) {
@@ -161,21 +185,38 @@ class SmtpClient {
 
   private attach(socket: net.Socket | tls.TLSSocket) {
     socket.setEncoding("utf8");
+    socket.setTimeout(TIMEOUT_MS);
     socket.on("data", (chunk: string) => {
       this.buffer += chunk;
       let index: number;
       while ((index = this.buffer.indexOf("\n")) !== -1) {
         const line = this.buffer.slice(0, index).replace(/\r$/, "");
         this.buffer = this.buffer.slice(index + 1);
-        const waiter = this.pending.shift();
-        if (waiter) waiter(line);
+        const waiter = this.waiter;
+        this.waiter = null;
+        if (waiter) waiter.resolve(line);
+        else this.lines.push(line);
       }
     });
+    socket.on("error", (err) => this.fail(`Connection failed: ${err.message}`));
+    socket.on("timeout", () => this.fail("The server stopped responding."));
+    socket.on("close", () => this.fail("The server closed the connection."));
+  }
+
+  /** Reject the pending read, and every later one, so a dead connection cannot hang. */
+  private fail(message: string) {
+    this.failure ??= new SmtpError(message);
+    const waiter = this.waiter;
+    this.waiter = null;
+    waiter?.reject(this.failure);
   }
 
   private nextLine(): Promise<string> {
-    return new Promise((resolve) => {
-      this.pending.push(resolve);
+    const line = this.lines.shift();
+    if (line !== undefined) return Promise.resolve(line);
+    if (this.failure) return Promise.reject(this.failure);
+    return new Promise((resolve, reject) => {
+      this.waiter = { resolve, reject };
     });
   }
 
@@ -207,21 +248,30 @@ class SmtpClient {
   }
 
   /** Upgrade a plaintext connection to TLS after STARTTLS. */
-  upgrade(): Promise<void> {
+  upgrade(host: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const plain = this.socket;
       plain.removeAllListeners("data");
+      plain.removeAllListeners("timeout");
+      plain.setTimeout(0);
+      // Anything sent in plaintext after the STARTTLS reply is untrusted.
+      this.buffer = "";
+      this.lines = [];
       const secured = tls.connect(
-        { socket: plain, rejectUnauthorized: true, servername: undefined },
+        { socket: plain, host, servername: serverName(host), rejectUnauthorized: true },
         () => {
           this.socket = secured;
           this.attach(secured);
           resolve();
         },
       );
-      secured.once("error", (err) =>
-        reject(new SmtpError(`TLS negotiation failed: ${err.message}`)),
-      );
+      const abort = (reason: string) => {
+        secured.destroy();
+        reject(new SmtpError(`TLS negotiation failed: ${reason}`));
+      };
+      secured.setTimeout(TIMEOUT_MS, () => abort("timed out"));
+      secured.once("error", (err) => abort(err.message));
+      secured.once("close", () => abort("connection closed"));
     });
   }
 }
