@@ -12,12 +12,19 @@ import { Field, Input } from "@/components/ui/input";
  * The same generic error is shown for an unknown account and a wrong password,
  * so the form cannot be used to discover valid email addresses.
  */
-export function LoginForm() {
+export function LoginForm({ requiresHttps }: { requiresHttps: boolean }) {
   const router = useRouter();
   const [email, setEmail] = React.useState("");
   const [password, setPassword] = React.useState("");
   const [error, setError] = React.useState<string | null>(null);
   const [submitting, setSubmitting] = React.useState(false);
+  // Browsers drop a Secure cookie on plain HTTP, so a sign-in would succeed and
+  // then lead straight back to this page. Say so instead.
+  const insecure = React.useSyncExternalStore(
+    () => () => undefined,
+    () => requiresHttps && !window.isSecureContext,
+    () => false,
+  );
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -70,6 +77,17 @@ export function LoginForm() {
         />
       </Field>
 
+      {insecure && (
+        <p
+          role="alert"
+          className="rounded-md border border-warning/25 bg-warning/10 px-3 py-2 text-[12px] leading-relaxed text-warning"
+        >
+          Signing in needs HTTPS. Open this dashboard through an https:// address, or set{" "}
+          <code className="font-mono">SESSION_COOKIE_INSECURE=1</code> if it is only
+          reachable from a network you trust.
+        </p>
+      )}
+
       {error && (
         <div
           role="alert"
@@ -84,7 +102,7 @@ export function LoginForm() {
         type="submit"
         variant="primary"
         size="md"
-        disabled={submitting}
+        disabled={submitting || insecure}
         className="w-full"
       >
         {submitting ? (

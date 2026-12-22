@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import { redirect } from "next/navigation";
-import { getCurrentUser } from "@/lib/auth/session";
-import { ensureBootstrapped } from "@/lib/bootstrap";
+import { getCurrentUser, sessionCookieSecure } from "@/lib/auth/session";
+import { ensureBootstrapped, hasUsers } from "@/lib/bootstrap";
 import { LoginForm } from "./login-form";
 
 export const metadata: Metadata = { title: "Sign in" };
@@ -18,7 +18,7 @@ export default async function LoginPage() {
   const user = await getCurrentUser();
   if (user) redirect("/");
 
-  const bootstrapConfigured = Boolean(process.env.BOOTSTRAP_ADMIN_PASSWORD);
+  const accountsExist = await hasUsers();
 
   return (
     <div className="relative flex min-h-dvh items-center justify-center overflow-hidden px-4">
@@ -54,14 +54,15 @@ export default async function LoginPage() {
         </div>
 
         <div className="rounded-xl border border-border bg-surface p-5 shadow-card">
-          <LoginForm />
+          <LoginForm requiresHttps={sessionCookieSecure()} />
         </div>
 
-        {!bootstrapConfigured && (
+        {!accountsExist && (
           <p className="mt-4 rounded-md border border-warning/25 bg-warning/10 px-3 py-2 text-[11px] leading-relaxed text-warning">
-            No administrator password is configured. Set{" "}
-            <code className="font-mono">BOOTSTRAP_ADMIN_PASSWORD</code> in your environment
-            file and restart the application to create the first account.
+            There is no account yet. Set{" "}
+            <code className="font-mono">BOOTSTRAP_ADMIN_PASSWORD</code> (at least 10
+            characters) in your environment file and restart the application to create the
+            first administrator.
           </p>
         )}
       </div>

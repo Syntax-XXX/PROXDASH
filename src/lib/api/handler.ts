@@ -59,10 +59,13 @@ export function toErrorResponse(err: unknown): NextResponse {
     }
     return jsonError("Validation failed.", 422, { fieldErrors });
   }
+  const code = err instanceof Error ? (err as { code?: unknown }).code : undefined;
   // PostgreSQL rejected the text form of a value, in practice a malformed uuid.
-  if (err instanceof Error && (err as { code?: unknown }).code === "22P02") {
-    return jsonError("Invalid identifier.", 400);
-  }
+  if (code === "22P02") return jsonError("Invalid identifier.", 400);
+  // A NUL character, which no text column can hold.
+  if (code === "22021" || code === "22P05") return jsonError("Invalid characters.", 400);
+  // The object a request refers to does not exist (any more).
+  if (code === "23503") return jsonError("The referenced object does not exist.", 422);
   const message = err instanceof Error ? err.message : "Unexpected error";
   // Log the detail server-side; return a generic message to the client.
   console.error("[api] unhandled error:", message);
@@ -100,17 +103,39 @@ export function withAuth<Args extends unknown[]>(
   };
 }
 
+/** Larger than any legitimate request; a dashboard layout is a few kilobytes. */
+const MAX_BODY_BYTES = 512 * 1024;
+
+/** Read a JSON body without buffering more than `MAX_BODY_BYTES`; null if invalid. */
+export async function readJson(request: Request): Promise<unknown> {
+  if (!request.body) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  const reader = request.body.getReader();
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => undefined);
+      throw new AuthorizationError("Request body is too large.", 413);
+    }
+    chunks.push(value);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
 /** Parse and validate a JSON body. */
 export async function parseJson<T>(
   request: Request,
   schema: ZodType<T>,
 ): Promise<T> {
-  let raw: unknown;
-  try {
-    raw = await request.json();
-  } catch {
-    throw new ValidationError({ _: "Request body must be valid JSON." });
-  }
+  const raw = await readJson(request);
+  if (raw === null) throw new ValidationError({ _: "Request body must be valid JSON." });
   return schema.parse(raw);
 }
 
@@ -129,5 +154,6 @@ export function intParam(url: URL, name: string): number | undefined {
   const value = url.searchParams.get(name);
   if (!value) return undefined;
   const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? parsed : undefined;
+  // Every parameter is a count or an age; PostgreSQL rejects negative ones.
+  return Number.isFinite(parsed) ? Math.min(Math.max(parsed, 0), 1_000_000) : undefined;
 }

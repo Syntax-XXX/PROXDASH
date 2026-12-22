@@ -1,5 +1,6 @@
 import "server-only";
 import { query } from "@/lib/db/pool";
+import { currentClientIp } from "@/lib/net/peer";
 
 /**
  * Audit logging.
@@ -48,7 +49,7 @@ export async function recordAudit(input: AuditInput): Promise<void> {
         input.targetType ?? null,
         input.targetId ?? null,
         JSON.stringify(scrub(input.metadata ?? {})),
-        input.ipAddress ?? null,
+        input.ipAddress ?? currentClientIp(),
       ],
     );
   } catch (err) {

@@ -1,4 +1,5 @@
 import "server-only";
+import { trustedProxies } from "@/lib/net/peer";
 
 /**
  * Server-side environment access. Fails fast with an actionable message rather
@@ -55,3 +56,19 @@ export const env = {
     },
   },
 } as const;
+
+/**
+ * Called once at start. A missing or malformed value stops the server with one
+ * clear message instead of failing on the first request that needs it.
+ */
+export function checkEnvironment(): void {
+  void env.databaseUrl;
+  trustedProxies();
+  const key = env.encryptionKey.trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(key)) {
+    console.warn(
+      "[env] APP_ENCRYPTION_KEY is not a 32-byte hex key. It still works, but a short " +
+        "passphrase is easy to guess from a database dump. See README, Rotating the key.",
+    );
+  }
+}

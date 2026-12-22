@@ -2,6 +2,7 @@ import "server-only";
 import { cookies, headers } from "next/headers";
 import { hashToken, randomToken } from "@/lib/crypto/secrets";
 import { query } from "@/lib/db/pool";
+import { currentClientIp } from "@/lib/net/peer";
 import type { Role } from "./password";
 import { roleHasPermission, type Permission } from "./password";
 
@@ -11,10 +12,18 @@ import { roleHasPermission, type Permission } from "./password";
  * The cookie carries a random opaque token; only its SHA-256 digest is stored
  * in the database, so a database read does not yield a usable session. Cookies
  * are httpOnly, SameSite=Lax, and Secure in production.
+ *
+ * A session ends after 12 hours, on sign-out, and whenever the password, role,
+ * or active state of its account changes. Signing in always issues a new token.
  */
 
 export const SESSION_COOKIE = "infra_session";
 const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+
+/** `Secure` unless the operator explicitly runs the dashboard without HTTPS. */
+export function sessionCookieSecure(): boolean {
+  return process.env.NODE_ENV === "production" && process.env.SESSION_COOKIE_INSECURE !== "1";
+}
 
 export interface SessionUser {
   id: string;
@@ -27,6 +36,12 @@ export async function createSession(
   userId: string,
   meta: { ipAddress?: string | null; userAgent?: string | null },
 ): Promise<string> {
+  const store = await cookies();
+  // The old token of this browser must not stay valid next to the new one.
+  const previous = store.get(SESSION_COOKIE)?.value;
+  if (previous) {
+    await query(`delete from sessions where token_hash = $1`, [hashToken(previous)]);
+  }
   const token = randomToken(32);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
   await query(
@@ -34,11 +49,10 @@ export async function createSession(
      values ($1, $2, $3, $4, $5)`,
     [userId, hashToken(token), expiresAt, meta.ipAddress ?? null, meta.userAgent ?? null],
   );
-  const store = await cookies();
   store.set(SESSION_COOKIE, token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: sessionCookieSecure(),
     path: "/",
     expires: expiresAt,
   });
@@ -54,6 +68,11 @@ export async function destroySession(): Promise<void> {
   store.delete(SESSION_COOKIE);
 }
 
+/** End every session of an account, for example after a password change. */
+export async function revokeSessions(userId: string): Promise<void> {
+  await query(`delete from sessions where user_id = $1`, [userId]);
+}
+
 interface SessionRow {
   id: string;
   user_id: string;
@@ -65,10 +84,16 @@ interface SessionRow {
 
 /** Resolve the current user, or null when unauthenticated/expired. */
 export async function getCurrentUser(): Promise<SessionUser | null> {
-  const store = await cookies();
-  const token = store.get(SESSION_COOKIE)?.value;
-  if (!token) return null;
+  const token = await sessionToken();
+  return token ? userForToken(token) : null;
+}
 
+export async function sessionToken(): Promise<string | undefined> {
+  return (await cookies()).get(SESSION_COOKIE)?.value;
+}
+
+/** Usable outside a request, e.g. to re-check a long-lived event stream. */
+export async function userForToken(token: string): Promise<SessionUser | null> {
   const rows = await query<SessionRow>(
     `select s.id, s.user_id, u.email, u.name, u.role, u.is_active
        from sessions s
@@ -153,9 +178,8 @@ export async function requestMeta(): Promise<{
   userAgent: string | null;
 }> {
   const h = await headers();
-  const forwarded = h.get("x-forwarded-for");
   return {
-    ipAddress: forwarded ? forwarded.split(",")[0].trim() : h.get("x-real-ip"),
+    ipAddress: currentClientIp(),
     userAgent: h.get("user-agent"),
   };
 }

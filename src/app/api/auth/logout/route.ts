@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { destroySession, getCurrentUser, requestMeta } from "@/lib/auth/session";
+import { assertSameOrigin, destroySession, getCurrentUser, requestMeta } from "@/lib/auth/session";
 import { recordAudit } from "@/lib/audit/log";
 import { toErrorResponse } from "@/lib/api/handler";
 
@@ -7,6 +7,7 @@ export const runtime = "nodejs";
 
 export async function POST() {
   try {
+    await assertSameOrigin();
     const user = await getCurrentUser();
     const meta = await requestMeta();
     await destroySession();

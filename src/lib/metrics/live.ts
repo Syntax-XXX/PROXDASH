@@ -23,7 +23,11 @@ type Listener = (event: LiveEvent) => void;
 
 declare global {
   var __infraLiveBus: Set<Listener> | undefined;
+  var __infraOpenStreams: Set<() => void> | undefined;
 }
+
+/** Close functions of all open event streams; they would block a shutdown. */
+export const openStreams: Set<() => void> = (globalThis.__infraOpenStreams ??= new Set());
 
 function bus(): Set<Listener> {
   if (!globalThis.__infraLiveBus) globalThis.__infraLiveBus = new Set();

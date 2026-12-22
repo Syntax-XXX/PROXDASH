@@ -11,7 +11,13 @@ export async function register(): Promise<void> {
   // Only the Node.js runtime has the database driver and timers we need.
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
 
-  const { env } = await import("@/lib/env");
+  const { env, checkEnvironment } = await import("@/lib/env");
+  checkEnvironment();
+  const { installPeerTracking } = await import("@/lib/net/peer");
+  installPeerTracking();
+  const { installShutdownHandler } = await import("@/lib/shutdown");
+  installShutdownHandler();
+
   if (!env.metrics.embeddedPollerEnabled) {
     console.info("[instrumentation] Embedded poller disabled.");
     return;
