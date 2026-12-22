@@ -13,12 +13,11 @@
  */
 
 import https from "node:https";
-import fs from "node:fs";
+import { loadDevCert } from "./dev-cert";
 
 const PORT = Number(process.env.MOCK_PROXMOX_PORT ?? 8006);
 const TOKEN_ID = process.env.MOCK_PROXMOX_TOKEN_ID ?? "monitor@pve!demo";
 const TOKEN_SECRET = process.env.MOCK_PROXMOX_TOKEN_SECRET ?? "demo-token-secret";
-const CERT_DIR = process.env.MOCK_PROXMOX_CERT_DIR ?? "/tmp/e2e-certs";
 
 const now = () => Math.floor(Date.now() / 1000);
 
@@ -263,10 +262,7 @@ function handle(path: string): { status: number; data: unknown } {
 }
 
 const server = https.createServer(
-  {
-    key: fs.readFileSync(`${CERT_DIR}/key.pem`),
-    cert: fs.readFileSync(`${CERT_DIR}/cert.pem`),
-  },
+  loadDevCert(),
   (req, res) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     const path = url.pathname.replace(/^\/api2\/json/, "");
