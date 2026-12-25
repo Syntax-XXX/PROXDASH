@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { AddIntegrationClient, type ModuleOption } from "./add-integration-client";
 import { listModules } from "@/lib/modules/registry";
 import { listModuleStates } from "@/lib/modules/integrations";
@@ -9,6 +9,7 @@ export const dynamic = "force-dynamic";
 
 /** Add-integration wizard; the available modules come from the registry. */
 export default async function AddIntegrationPage() {
+  await requirePageUser();
   const moduleStates = await listModuleStates();
   const enabledById = new Map(moduleStates.map((m) => [m.id, m.enabled]));
 

@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { MetricsExplorer } from "./metrics-explorer";
 import { enabledModuleIds, listInstances } from "@/lib/modules/integrations";
 import { getModule } from "@/lib/modules/registry";
@@ -13,6 +13,7 @@ export default async function MetricsPage({
 }: {
   searchParams: Promise<{ metric?: string; kind?: string; instance?: string }>;
 }) {
+  await requirePageUser();
   const [params, instances, moduleIds] = await Promise.all([
     searchParams,
     listInstances(),

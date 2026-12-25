@@ -85,7 +85,7 @@ async function main() {
   base = `http://127.0.0.1:${port}`;
   const server = spawn(
     process.execPath,
-    [path.resolve("node_modules/next/dist/bin/next"), "start", "-H", "127.0.0.1", "-p", String(port)],
+    [path.resolve("node_modules/next/dist/bin/next"), "start", "-H", "127.0.0.1", "-p", String(port), "--keepAliveTimeout", "70000"],
     {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
@@ -109,6 +109,8 @@ async function main() {
       assert.ok(i < 100 && server.exitCode === null, `server did not start:\n${log}`);
       await new Promise((resolve) => setTimeout(resolve, 200));
     }
+    // Answers only once the instrumentation hook has finished.
+    await call("GET", "/api/health");
     for (const role of ["admin", "operator", "viewer"] as const) {
       cookies[role] = await login(mail(role));
     }
@@ -119,7 +121,7 @@ async function main() {
         console.log(`  ok   ${name}`);
       } catch (err) {
         failures += 1;
-        console.log(`  FAIL ${name}\n       ${err instanceof Error ? err.message : err}`);
+        console.log(`  FAIL ${name}\n       ${err instanceof Error ? `${err.message} ${err.cause ?? ""}` : err}`);
       }
     }
 
@@ -184,7 +186,7 @@ const ROUTES: Array<[method: string, path: string, minimum: Role | "any"]> = [
   ["POST", "/api/account/password", "any"],
 ];
 /** Checked separately, or public on purpose. */
-const OTHER_ROUTES = ["POST /api/settings", "GET /api/stream", "GET /api/auth/login", "POST /api/auth/login", "POST /api/auth/logout"];
+const OTHER_ROUTES = ["GET /api/health", "POST /api/settings", "GET /api/stream", "GET /api/auth/login", "POST /api/auth/login", "POST /api/auth/logout"];
 
 function defineChecks(db: Client, ids: Record<Role, string>, cookies: Record<Role, string>) {
   check("the role table covers every route handler", async () => {
@@ -241,6 +243,32 @@ function defineChecks(db: Client, ids: Record<Role, string>, cookies: Record<Rol
       const res = await call("GET", url, { cookie: cookies.viewer });
       assert.ok(res.status < 500, `${url} answered ${res.status}`);
     }
+  });
+
+  check("pages send a policy whose nonce is on every script, and need a session", async () => {
+    const res = await call("GET", "/login");
+    const policy = res.headers.get("content-security-policy") ?? "";
+    const nonce = /'nonce-([^']+)'/.exec(policy)?.[1];
+    assert.ok(nonce, policy);
+    const scripts = [...(await res.text()).matchAll(/<script\b[^>]*>/g)].map((m) => m[0]);
+    assert.ok(scripts.length > 0);
+    for (const tag of scripts) assert.ok(tag.includes(`nonce="${nonce}"`), tag);
+    assert.equal(res.headers.get("x-content-type-options"), "nosniff");
+
+    for (const page of ["/", "/status", "/alerts", "/events", "/metrics", "/integrations", "/settings", `/integrations/${MISSING}`]) {
+      const anonymous = await call("GET", page);
+      assert.equal(anonymous.headers.get("location"), "/login", page);
+    }
+    for (const page of ["/integrations/not-a-uuid", `/integrations/${MISSING}`]) {
+      assert.equal((await call("GET", page, { cookie: cookies.viewer })).status, 404, page);
+    }
+  });
+
+  check("the health check is public and API answers are not cached", async () => {
+    const res = await call("GET", "/api/health");
+    assert.equal(res.status, 200);
+    assert.deepEqual(await res.json(), { status: "ok", database: "ok", poller: "disabled" });
+    assert.match(res.headers.get("cache-control") ?? "", /no-store/);
   });
 
   check("cross-origin and oversized requests are refused", async () => {

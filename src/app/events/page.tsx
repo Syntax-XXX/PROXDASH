@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { EventsClient } from "./events-client";
 import { listInstances } from "@/lib/modules/integrations";
 
@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 
 /** Event feed page. */
 export default async function EventsPage() {
+  await requirePageUser();
   const instances = await listInstances();
   return (
     <PageShell

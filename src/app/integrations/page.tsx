@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { AlertTriangle, CheckCircle2, Clock, Plus } from "lucide-react";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { Card } from "@/components/ui/card";
 import { Badge, StatusDot } from "@/components/ui/badge";
 import { ModuleToggle } from "./module-toggle";
@@ -20,6 +20,7 @@ export const dynamic = "force-dynamic";
  * connections, which is why both are listed separately.
  */
 export default async function IntegrationsPage() {
+  await requirePageUser();
   const [instances, moduleStates] = await Promise.all([
     listInstances(),
     listModuleStates(),

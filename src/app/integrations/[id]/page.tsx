@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { IntegrationDetailClient } from "./integration-detail-client";
 import {
   getInstance,
@@ -20,8 +20,10 @@ export default async function IntegrationDetailPage({
 }: {
   params: Promise<{ id: string }>;
 }) {
+  await requirePageUser();
   const { id } = await params;
-  const row = await getInstance(id);
+  // Anything else is a mistyped address; PostgreSQL would reject it as an error.
+  const row = /^[0-9a-f-]{36}$/i.test(id) ? await getInstance(id) : null;
   if (!row) notFound();
 
   const mod = getModule(row.module_id);

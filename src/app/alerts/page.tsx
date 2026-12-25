@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { AlertsClient } from "./alerts-client";
 import { listInstances } from "@/lib/modules/integrations";
 
@@ -8,6 +8,7 @@ export const dynamic = "force-dynamic";
 
 /** Alerts page: firing alerts and the generic rule engine. */
 export default async function AlertsPage() {
+  await requirePageUser();
   const instances = await listInstances();
   return (
     <PageShell

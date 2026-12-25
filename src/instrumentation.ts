@@ -12,7 +12,13 @@ export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
 
   const { env, checkEnvironment } = await import("@/lib/env");
-  checkEnvironment();
+  try {
+    checkEnvironment();
+  } catch (err) {
+    // Next.js would log the error and keep a server running that cannot answer.
+    console.error(`[env] ${err instanceof Error ? err.message : err}`);
+    process.exit(1);
+  }
   const { installPeerTracking } = await import("@/lib/net/peer");
   installPeerTracking();
   const { installShutdownHandler } = await import("@/lib/shutdown");

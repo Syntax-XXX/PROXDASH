@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
+import { headers } from "next/headers";
 import "./globals.css";
 import { ThemeProvider } from "@/components/layout/theme-provider";
 import { ToastProvider } from "@/components/ui/toast";
@@ -32,9 +33,10 @@ export const viewport: Viewport = {
  */
 const THEME_INIT = `(function(){try{var t=localStorage.getItem('infra-theme');var m=localStorage.getItem('infra-density');var r=document.documentElement;r.classList.remove('dark','light');r.classList.add(t==='light'?'light':'dark');if(m)r.dataset.density=m;}catch(e){document.documentElement.classList.add('dark');}})();`;
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{ children: React.ReactNode }>) {
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html
       lang="en"
@@ -42,7 +44,12 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <head>
-        <script dangerouslySetInnerHTML={{ __html: THEME_INIT }} />
+        {/* The browser hides the nonce from scripts, so React would report a mismatch. */}
+        <script
+          nonce={nonce}
+          suppressHydrationWarning
+          dangerouslySetInnerHTML={{ __html: THEME_INIT }}
+        />
       </head>
       <body className="min-h-dvh bg-canvas text-text antialiased">
         <ThemeProvider>

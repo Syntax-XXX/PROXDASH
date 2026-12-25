@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Activity, AlertTriangle, Boxes, CheckCircle2, Server } from "lucide-react";
-import { PageShell } from "@/components/layout/page-shell";
+import { PageShell, requirePageUser } from "@/components/layout/page-shell";
 import { Card } from "@/components/ui/card";
 import { Badge, StatusDot } from "@/components/ui/badge";
 import { StatTile } from "@/components/ui/stat-tile";
@@ -33,6 +33,7 @@ export const dynamic = "force-dynamic";
  * Every figure is derived from stored data.
  */
 export default async function StatusPage() {
+  await requirePageUser();
   // One clock read for the whole render, so every relative label agrees.
   const now = new Date();
   const [instances, moduleIds, alerts, counts, events, snapshots, poller] =
